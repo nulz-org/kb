@@ -1,48 +1,47 @@
-# Engine Calibration Knowledge Base
+<div align="center">
 
-A local, self-contained, graph-compiled knowledge base covering internal combustion engine calibration across physics, sensors, control theory, spark-ignition (SI), compression-ignition (diesel), hybrid powertrains (HEV/PHEV), alternative fuels, motorsport strategies, and OEM/standalone ECU architectures.
+<img src="docs/assets/logo.svg" width="96" alt="nulz kb logo" />
 
-Designed for two primary workflows:
-1. **Compact agent bootstrap** (`bootstrap/`) -- deterministic, profile-scoped startup context loaded before starting a calibration or reverse-engineering task.
-2. **Graph-assisted technical lookup** (`topics/` + `build/` + `tools/kb.py`) -- fast local FTS5 + Personalized PageRank (PPR) search, causal impact analysis, dependency path tracing, and symptom diagnosis with zero external dependencies (Python 3.11+ standard library only).
+# nulz kb
 
-## Architecture
+**Zero-dependency, graph-compiled internal combustion engine & ECU calibration knowledge base with FTS5+PageRank search, symptom diagnosis, engineering calculators, and a local MCP server.**
+Give engineers and AI agents fast, deterministic, physics-grounded lookup across SI, diesel, hybrid, alternative-fuel, motorsport, and OEM/standalone ECU calibration.
+
+</div>
+
+**Contents:** [At a glance](#at-a-glance) | [Features](#features) | [Quick start](#quick-start) | [Local MCP server & agent integration](#local-mcp-server--agent-integration) | [Usage telemetry & OpenTelemetry export](#usage-telemetry--opentelemetry-export) | [Repository map](#repository-map) | [Running tests](#running-tests) | [License](#license)
+
+## At a glance
 
 ```text
-engine-calibration-kb/
-|-- domains.toml         # Canonical registry of 15 calibration domains
-|-- sources.toml         # Provenance registry of open technical sources and textbooks
-|-- sources.lock.toml    # Reproducible fetch/extraction lockfile (sha256, file counts)
-|-- SCHEMA.md            # Frontmatter, typed-edge ontology, and L1/L2 authoring contract
-|-- bootstrap/           # Layer 0: hand-curated startup context + profile overlays
-|   |-- 00-core-invariants.md
-|   |-- 01-ecu-taxonomy.md
-|   |-- 02-formulas-quickref.md
-|   `-- profiles/
-|       |-- si.md
-|       |-- diesel.md
-|       |-- hev.md
-|       |-- alt-fuel.md
-|       `-- motorsport.md
-|-- topics/              # Layer 1: 71 domain-grouped Markdown cards (10 symptoms, 6 ECU platforms)
-|-- bench/
-|   `-- queries.toml     # Regression benchmark suite (search, diagnose, impact, path)
-|-- build/               # Compiled deterministic outputs (`kb.py build`)
-|   |-- graph.json       # Full typed graph, centrality metrics, communities, topo order
-|   |-- GRAPH_REPORT.md  # God nodes, communities, calibration order, cross-domain bridges
-|   |-- tree.json        # Hierarchical L0 domain/topic tree
-|   `-- index.sqlite     # Local SQLite FTS5 index (gitignored, rebuilt automatically)
-|-- tools/
-|   |-- kb.py            # Zero-dependency CLI (build, bootstrap, search, show, impact, path, diagnose, calc, stats, feedback, check, bench)
-|   |-- calc.py          # Physics-grounded engineering calculators (Draper knock, injector/KRKTE, E85, air mass, turbo, EOI, MAF, BMEP)
-|   |-- mcp_server.py    # Zero-dependency local MCP server over stdio (JSON-RPC 2.0)
-|   |-- telemetry.py     # Local JSONL usage/feedback loop (OTel GenAI SemConv) and optional OTLP/HTTP traces/metrics/logs exporter
-|   `-- refs.py          # Reference fetcher, extractor, OCR fallback, and raw corpus search engine
-`-- tests/
-    `-- test_kb.py       # Unit, integrity, MCP, and benchmark tests (`python3 -m unittest`)
+Problem  ICE calibration physics, control-loop coupling, OEM strategies, and diagnostic
+         symptom trees are scattered across dense textbooks and vendor manuals, forcing
+         engineers and AI agents to guess or load huge unverified contexts.
+
+nulz     Compiles typed Markdown topic cards into a deterministic knowledge graph with
+         FTS5 BM25 + Personalized PageRank search, causal impact and path tracing,
+         symptom diagnosis, verified calculators, and a local stdio MCP server using
+         only Python 3.11+ standard library.
+
+Setup    Clone the repository and run `python3 tools/kb.py build` and
+         `python3 tools/kb.py bootstrap --profile si`, or attach `tools/mcp_server.py`
+         directly to any MCP-compatible client.
 ```
 
-## Quick Start
+## Features
+
+| | |
+| --- | --- |
+| **Compact agent bootstrap** | Profile-scoped Layer 0 startup context (`bootstrap/`: core invariants, ECU taxonomy, quickref formulas, and `si`, `diesel`, `hev`, `alt-fuel`, `motorsport` overlays) sized to fit tight agent budgets |
+| **FTS5 + PageRank search** | Local SQLite FTS5 BM25 combined with Personalized PageRank (PPR) over the compiled typed graph, returning direct hits plus 1-2 hop causal neighbors |
+| **Layered topic reading** | Inspect domain-grouped Markdown cards (`topics/`) at `L0` (1-line summary), `L1` (invariants, equations, typed edges), or `L2` (full technical article) |
+| **Causal impact & path tracing** | Trace downstream physical and procedural side effects (`impact`) and shortest causal or calibration-order paths (`path`) between subsystems |
+| **Symptom diagnosis** | Reverse-trace drivability and datalog symptoms (`diagnose`) to ranked root causes and verification checks |
+| **Engineering calculators** | Physics-grounded calculators (`tools/calc.py`) for Draper knock frequency, injector sizing / KRKTE, ethanol / E85 blends, air mass, turbo matching, diesel EOI, MAF scaling, and BMEP |
+| **Zero-dependency MCP server** | Standard JSON-RPC 2.0 stdio MCP server (`tools/mcp_server.py`) exposing tools and resources with zero external Python packages |
+| **Reference cache & OTel telemetry** | Reproducible reference fetcher/extractor (`sources.lock.toml`) plus local JSONL effectiveness analytics and optional OTLP/HTTP trace, metric, and log export |
+
+## Quick start
 
 ```bash
 # Build compiled graph, report, tree, and local FTS5 index
@@ -103,9 +102,10 @@ python3 tools/kb.py refs probe "https://www.ecumaster.com/user-manuals/"
 
 For portal-gated racing ECU software (`motec_manuals`, `haltech_manuals`, `emtron_manuals`, `syvecs_manuals`) or local textbooks (`reference-book`), drop downloaded `.exe`/`.msi`/`.zip`/`.chm`/`.pdf` files into `raw/local/<source_id>/` and run `python3 tools/kb.py refs fetch --id <source_id>` -- the extractor recursively unpacks nested archives/CHMs and extracts plain text into `raw/_text/<source_id>/`.
 
-## Local MCP Server & Agent Integration
+## Local MCP server & agent integration
 
 `tools/mcp_server.py` exposes the entire knowledge base over standard MCP JSON-RPC 2.0 stdio with zero external dependencies:
+
 - **Tools:** `engine_calibration_kb_bootstrap`, `engine_calibration_kb_search_topics`, `engine_calibration_kb_get_topic`, `engine_calibration_kb_diagnose_symptom`, `engine_calibration_kb_trace_impact`, `engine_calibration_kb_find_causal_path`, `engine_calibration_kb_list_domains`, `engine_calibration_kb_search_manuals`, `engine_calibration_kb_calculate`, `engine_calibration_kb_log_feedback`.
 - **Resources:** `engine-calibration-kb://bootstrap/all`, `engine-calibration-kb://graph/report`, `engine-calibration-kb://domains`.
 
@@ -116,18 +116,19 @@ Example MCP client configuration (`mcpServers`; point `command` at a Python 3.11
   "mcpServers": {
     "engine-calibration-kb": {
       "command": "python3",
-      "args": ["/path/to/engine-calibration-kb/tools/mcp_server.py"]
+      "args": ["/path/to/kb/tools/mcp_server.py"]
     }
   }
 }
 ```
 
 When using the CLI directly instead of MCP, instruct the agent at the start of a calibration task to:
-1. Run `python3 /path/to/engine-calibration-kb/tools/kb.py bootstrap --profile <profile>` to load core invariants, taxonomy, formulas, and the graph map.
+
+1. Run `python3 /path/to/kb/tools/kb.py bootstrap --profile <profile>` to load core invariants, taxonomy, formulas, and the graph map.
 2. Use `search`, `diagnose`, `show --level l1`, `impact`, and `path` to pull only the exact nodes needed instead of loading the entire repository.
 3. Escalate to `show --level l2` or `refs search` only for the specific topics and primary references relevant to the active decision.
 
-## Usage Telemetry, Feedback Loop & OpenTelemetry Export
+## Usage telemetry & OpenTelemetry export
 
 Both the MCP server and CLI query commands record lightweight, fail-silent usage events to local `logs/usage.jsonl` (gitignored) using OpenTelemetry GenAI Semantic Conventions (`gen_ai.operation.name`, `gen_ai.tool.name`, `duration_ms`, `error.type`) plus KB-specific signals (`kb.channel`, `kb.hit_count`, `kb.top_id`, `kb.top_score`, `kb.level`, `kb.path_mode`, `kb.calculator`). Explicit outcome feedback (`helpful`, `partial`, `missing`, `inaccurate`) is logged append-only to `logs/feedback.jsonl` via `kb.py feedback` or MCP `engine_calibration_kb_log_feedback`.
 
@@ -141,7 +142,20 @@ Both the MCP server and CLI query commands record lightweight, fail-silent usage
   - `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, and optional W3C `TRACEPARENT`
 - Disable local and OTLP telemetry completely with `ENGINE_KB_TELEMETRY=0`, or redirect log files with `ENGINE_KB_TELEMETRY_PATH` / `ENGINE_KB_FEEDBACK_PATH`.
 
-## Running Tests
+## Repository map
+
+| Path | Contents |
+| --- | --- |
+| [`bootstrap/`](bootstrap/) | Layer 0 hand-curated startup context (`00-core-invariants.md`, `01-ecu-taxonomy.md`, `02-formulas-quickref.md`) and domain `profiles/` |
+| [`topics/`](topics/) | Layer 1 domain-grouped Markdown calibration cards, symptom guides, and ECU platform references |
+| [`build/`](build/) | Compiled deterministic outputs (`graph.json`, `GRAPH_REPORT.md`, `tree.json`) and local gitignored SQLite FTS5 index |
+| [`tools/`](tools/) | Zero-dependency CLI (`kb.py`), physics calculators (`calc.py`), stdio MCP server (`mcp_server.py`), OTel telemetry (`telemetry.py`), and reference engine (`refs.py`) |
+| [`bench/`](bench/) | Regression benchmark suite (`queries.toml`) for search, symptom diagnosis, impact, and causal paths |
+| [`tests/`](tests/) | Unit, graph integrity, MCP protocol, and benchmark test suites (`test_kb.py`) |
+| [`docs/`](docs/) | Visual identity assets (`assets/logo.svg`) |
+| [`SCHEMA.md`](SCHEMA.md) | Frontmatter, typed-edge ontology, and L1/L2 authoring contract (paired with `domains.toml`, `sources.toml`, `sources.lock.toml`) |
+
+## Running tests
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -149,5 +163,14 @@ python3 -m unittest discover -s tests -v
 
 ## License
 
-MIT -- see [LICENSE](LICENSE).
-Note: third-party reference materials cached locally under `raw/` (gitignored) remain subject to their respective publishers' licenses.
+This project is available under the [MIT License](LICENSE):
+
+- **You can** use, copy, modify, merge, publish, distribute, sublicense, and
+  sell copies of the software and knowledge base content.
+- **You must** include the copyright notice and [LICENSE](LICENSE) text in all
+  copies or substantial portions of the repository.
+
+Third-party reference materials cached locally under `raw/` (gitignored) remain
+subject to their respective publishers' licenses.
+
+> Copyright (c) 2026 Ivan Rudoy
