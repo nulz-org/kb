@@ -5,26 +5,67 @@ on:
     branches: ["master"]
   pull_request:
 
+concurrency:
+  group: verify-kb-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+permissions:
+  contents: read
+
 jobs:
+  static-analysis:
+    name: Static analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Sync locked environment
+        run: uv sync --frozen --python "3.11"
+
+      - name: Run static analysis checks
+        env:
+          UV_FROZEN: "1"
+          UV_NO_SYNC: "1"
+          UV_PYTHON: "3.11"
+        run: make static-check
+
   verify:
-    runs-on: ubuntu-latest
+    name: Verify KB (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.13"]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
           python-version: ${{ matrix.python-version }}
+          enable-cache: false
 
       - name: Validate KB schema, graph, and build freshness
-        run: python3 tools/kb.py check
+        run: uv run --no-project --python "${{ matrix.python-version }}" python tools/kb.py check
 
       - name: Run retrieval, diagnosis, impact, and path benchmarks
-        run: python3 tools/kb.py bench
+        run: uv run --no-project --python "${{ matrix.python-version }}" python tools/kb.py bench
 
-      - name: Run unit, MCP, and calculator test suite
-        run: python3 -m unittest discover -s tests -v
+      - name: Run unit, MCP, calculator, and file-limits test suite
+        run: uv run --no-project --python "${{ matrix.python-version }}" python -m unittest discover -s tests -v

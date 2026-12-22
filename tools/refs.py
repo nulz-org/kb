@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Reference source fetcher, text extractor, lockfile manager, and raw-text search.
 
 Uses Python 3.11+ standard library only, plus optional system `git` and `pdftotext`.
@@ -10,519 +9,495 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
-import hashlib
-import html.parser
+import http.client
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
-import tomllib
 import urllib.error
 import urllib.parse
-import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "engine-calibration-kb/1.0 (+local-reference-fetcher)"
-VALID_FETCH_TYPES = frozenset(
-    {"git", "pdf", "html", "html-pdf-index", "installer-extract", "confluence-public", "manual-local"}
+from _refs_extract import (
+    ARCHIVE_EXTENSIONS,
+    MAX_REPO_TEXT_BYTES,
+    TEXT_REPO_EXTENSIONS,
+    USER_AGENT,
+    _detect_extension,
+    _download_bytes,
+    _extract_docs_from_tree,
+    _extract_git_texts,
+    _extract_local_manual,
+    _extract_pdf_to_text,
+    _hash_directory,
+    _is_garbled_pdf_text,
+    _safe_filename,
+    html_to_text,
 )
-TEXT_REPO_EXTENSIONS = frozenset({".md", ".markdown", ".txt", ".rst", ".adoc"})
-ARCHIVE_EXTENSIONS = frozenset({".exe", ".msi", ".zip", ".7z", ".cab", ".chm"})
-MAX_REPO_TEXT_BYTES = 2 * 1024 * 1024  # 2 MB per markdown/text file
+from _refs_query import (
+    dump_lockfile,
+    extract_links_from_raw,
+    load_lockfile,
+    probe_download_links,
+    refs_coverage,
+    refs_status,
+    save_lockfile,
+    search_raw_texts,
+    verify_source_urls,
+)
+
+__all__ = [
+    "ARCHIVE_EXTENSIONS",
+    "MAX_REPO_TEXT_BYTES",
+    "TEXT_REPO_EXTENSIONS",
+    "USER_AGENT",
+    "VALID_FETCH_TYPES",
+    "_extract_local_manual",
+    "_is_garbled_pdf_text",
+    "dump_lockfile",
+    "extract_links_from_raw",
+    "fetch_source",
+    "html_to_text",
+    "load_lockfile",
+    "probe_download_links",
+    "refs_coverage",
+    "refs_status",
+    "save_lockfile",
+    "search_raw_texts",
+    "verify_source_urls",
+]
+
+VALID_FETCH_TYPES = frozenset(
+    {
+        "git",
+        "pdf",
+        "html",
+        "html-pdf-index",
+        "installer-extract",
+        "confluence-public",
+        "manual-local",
+    }
+)
+MIN_CONFLUENCE_PAGE_CHARS = 60
 
 
-class _HTMLTextExtractor(html.parser.HTMLParser):
-    """Strip scripts/styles/nav and convert HTML into clean readable plain text."""
-
-    SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "nav", "footer", "iframe"})
-    BLOCK_TAGS = frozenset(
-        {
-            "p",
-            "div",
-            "section",
-            "article",
-            "main",
-            "br",
-            "li",
-            "tr",
-            "h1",
-            "h2",
-            "h3",
-            "h4",
-            "h5",
-            "h6",
-            "pre",
-            "blockquote",
-            "dt",
-            "dd",
-        }
-    )
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
-        self._chunks: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        t = tag.lower()
-        if t in self.SKIP_TAGS:
-            self._skip_depth += 1
-        elif self._skip_depth == 0 and t in self.BLOCK_TAGS:
-            self._chunks.append("\n")
-            if t in ("h1", "h2", "h3", "h4"):
-                self._chunks.append("#" * int(t[1]) + " ")
-
-    def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if t in self.SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-        elif self._skip_depth == 0 and t in self.BLOCK_TAGS:
-            self._chunks.append("\n")
-
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0:
-            self._chunks.append(data)
-
-    def get_text(self) -> str:
-        raw = "".join(self._chunks)
-        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.splitlines()]
-        out: list[str] = []
-        blank_run = 0
-        for ln in lines:
-            if not ln:
-                blank_run += 1
-                if blank_run <= 1:
-                    out.append("")
-            else:
-                blank_run = 0
-                out.append(ln)
-        return "\n".join(out).strip() + "\n"
+@dataclass(frozen=True)
+class _FetchContext:
+    root: Path
+    source_id: str
+    fetch_type: str
+    raw_dir: Path
+    text_dir: Path
+    now_iso: str
+    force: bool
+    reextract: bool
+    timeout: int
 
 
-def html_to_text(html_content: str) -> str:
-    parser = _HTMLTextExtractor()
-    parser.feed(html_content)
-    parser.close()
-    return parser.get_text()
+def _cached_result(ctx: _FetchContext, urls: list[str]) -> dict[str, Any] | None:
+    if not (ctx.raw_dir.exists() and ctx.text_dir.exists()):
+        return None
+    digest, text_count, text_bytes = _hash_directory(ctx.text_dir)
+    _, raw_count, _ = _hash_directory(ctx.raw_dir)
+    if raw_count <= 0 or text_count <= 0:
+        return None
+    return {
+        "fetch_type": ctx.fetch_type,
+        "status": "fetched",
+        "fetched_at": ctx.now_iso,
+        "raw_files": raw_count,
+        "text_files": text_count,
+        "text_bytes": text_bytes,
+        "sha256": digest,
+        "urls": urls,
+    }
 
 
-def _toml_escape(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-    return f'"{escaped}"'
+def _fetch_local_entry(
+    ctx: _FetchContext,
+    local_dir: Path,
+    meta: dict[str, Any],
+    *,
+    empty_status: str,
+) -> dict[str, Any]:
+    raw_count, text_count = _extract_local_manual(local_dir, ctx.text_dir)
+    digest, _, text_bytes = _hash_directory(ctx.text_dir)
+    return {
+        "fetch_type": ctx.fetch_type,
+        "status": "local-present" if raw_count > 0 else empty_status,
+        "fetched_at": ctx.now_iso,
+        "raw_files": raw_count,
+        "text_files": text_count,
+        "text_bytes": text_bytes,
+        "sha256": digest,
+        "urls": [str(meta.get("url", ""))],
+    }
 
 
-def dump_lockfile(lock_data: dict[str, dict[str, Any]]) -> str:
-    lines = [
-        "# Auto-generated by `python3 tools/kb.py refs fetch`.",
-        "# Tracks provenance hashes of locally cached reference sources under `raw/` (gitignored).",
-        "",
-    ]
-    for sid in sorted(lock_data.keys()):
-        entry = lock_data[sid]
-        lines.append(f"[lock.{sid}]")
-        for key in (
-            "fetch_type",
-            "status",
-            "fetched_at",
-            "raw_files",
-            "text_files",
-            "text_bytes",
-            "sha256",
-            "git_commit",
-            "urls",
-        ):
-            if key not in entry or entry[key] is None:
-                continue
-            val = entry[key]
-            if isinstance(val, bool):
-                lines.append(f"{key} = {'true' if val else 'false'}")
-            elif isinstance(val, int):
-                lines.append(f"{key} = {val}")
-            elif isinstance(val, str):
-                lines.append(f"{key} = {_toml_escape(val)}")
-            elif isinstance(val, list):
-                items = ", ".join(_toml_escape(str(x)) for x in val)
-                lines.append(f"{key} = [{items}]")
-        lines.append("")
-    return "\n".join(lines)
+def _fetch_git_source(ctx: _FetchContext, repo_url: str) -> dict[str, Any]:
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        raise RuntimeError("git is required to fetch git reference sources")
 
+    valid_repo = False
+    if ctx.raw_dir.exists() and (ctx.raw_dir / ".git").exists():
+        chk = subprocess.run(  # noqa: S603
+            [git_bin, "-C", str(ctx.raw_dir), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        valid_repo = chk.returncode == 0
 
-def load_lockfile(root: Path) -> dict[str, dict[str, Any]]:
-    path = root / "sources.lock.toml"
-    if not path.exists():
-        return {}
-    with path.open("rb") as f:
-        data = tomllib.load(f)
-    lock = data.get("lock", {})
-    return lock if isinstance(lock, dict) else {}
-
-
-def save_lockfile(root: Path, lock_data: dict[str, dict[str, Any]]) -> Path:
-    path = root / "sources.lock.toml"
-    path.write_text(dump_lockfile(lock_data), encoding="utf-8")
-    return path
-
-
-def _detect_extension(data: bytes, fallback: str = "") -> str:
-    head = data[:16]
-    if head.startswith(b"%PDF-"):
-        return ".pdf"
-    if head.startswith(b"MZ"):
-        return ".exe"
-    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
-        return ".msi"
-    if head.startswith(b"PK\x03\x04"):
-        return ".zip"
-    if head.startswith(b"MSCF"):
-        return ".cab"
-    if head.startswith(b"ITSF"):
-        return ".chm"
-    if head.startswith(b"7z\xbc\xaf\x27\x1c"):
-        return ".7z"
-    return fallback
-
-
-def _safe_filename(url: str, fallback_ext: str, idx: int) -> str:
-    parsed = urllib.parse.urlparse(url)
-    leaf = Path(parsed.path.rstrip("/")).name
-    if not leaf:
-        leaf = f"page_{idx:02d}"
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", leaf).strip("_")
-    if not stem:
-        stem = f"page_{idx:02d}"
-    if fallback_ext and not stem.lower().endswith(fallback_ext.lower()):
-        stem = f"{stem}{fallback_ext}"
-    return stem
-
-
-def _hash_directory(directory: Path) -> tuple[str, int, int]:
-    """Deterministic SHA-256 over all files in a directory (excluding .git)."""
-    if not directory.exists():
-        return "", 0, 0
-    h = hashlib.sha256()
-    file_count = 0
-    total_bytes = 0
-    for path in sorted(p for p in directory.rglob("*") if p.is_file()):
-        if ".git" in path.parts:
-            continue
-        rel = path.relative_to(directory).as_posix()
-        data = path.read_bytes()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        h.update(hashlib.sha256(data).digest())
-        h.update(b"\n")
-        file_count += 1
-        total_bytes += len(data)
-    return h.hexdigest() if file_count > 0 else "", file_count, total_bytes
-
-
-def _download_bytes(url: str, timeout: int = 30) -> tuple[bytes, str]:
-    curl = shutil.which("curl")
-    if curl:
-        proc = subprocess.run(
+    if valid_repo:
+        if ctx.force:
+            subprocess.run(  # noqa: S603
+                [git_bin, "-C", str(ctx.raw_dir), "pull", "--ff-only"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+    else:
+        if ctx.raw_dir.exists():
+            shutil.rmtree(ctx.raw_dir)
+        ctx.raw_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(  # noqa: S603
             [
-                curl,
-                "-fsSL",
-                "--connect-timeout",
-                str(min(timeout, 8)),
-                "--max-time",
-                str(timeout),
-                "-A",
-                USER_AGENT,
-                url,
+                git_bin,
+                "clone",
+                "--depth",
+                "1",
+                "--filter=blob:none",
+                "--no-checkout",
+                repo_url,
+                str(ctx.raw_dir),
             ],
             capture_output=True,
-            check=False,
+            text=True,
+            timeout=max(ctx.timeout * 3, 60),
+            check=True,
         )
-        if proc.returncode == 0:
-            return proc.stdout, ""
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"curl failed ({proc.returncode}) for {url}: {err}")
-
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        ctype = resp.headers.get("Content-Type", "")
-        return resp.read(), ctype
-
-
-def _ocr_pdf_to_text(pdf_path: Path, txt_path: Path, *, dpi: int = 150) -> bool:
-    pdftoppm = shutil.which("pdftoppm")
-    tesseract = shutil.which("tesseract")
-    if not pdftoppm or not tesseract:
-        return False
-
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        prefix = tmp_dir / "page"
-        render = subprocess.run(
-            [pdftoppm, "-gray", "-r", str(dpi), "-png", str(pdf_path), str(prefix)],
+        subprocess.run(  # noqa: S603
+            [
+                git_bin,
+                "-C",
+                str(ctx.raw_dir),
+                "sparse-checkout",
+                "set",
+                "--no-cone",
+                "*.md",
+                "*.markdown",
+                "*.txt",
+                "*.rst",
+                "*.adoc",
+            ],
             capture_output=True,
             text=True,
-            timeout=300,
-            check=False,
+            timeout=30,
+            check=True,
         )
-        if render.returncode != 0:
-            return False
-        pages = sorted(tmp_dir.glob("page-*.png"))
-        if not pages:
-            return False
-
-        ocr_env = dict(os.environ, OMP_THREAD_LIMIT="1")
-
-        def _ocr_page(page_path: Path) -> tuple[str, str]:
-            proc = subprocess.run(
-                [tesseract, str(page_path), "stdout", "--oem", "1", "--psm", "3", "-l", "eng"],
-                capture_output=True,
-                text=True,
-                env=ocr_env,
-                timeout=60,
-                check=False,
-            )
-            return page_path.stem, proc.stdout.strip() if proc.returncode == 0 else ""
-
-        workers = min(os.cpu_count() or 4, 8)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(_ocr_page, pages))
-
-        chunks = [f"--- {name.upper()} ---\n{text}" for name, text in results if text]
-        if not chunks:
-            return False
-        txt_path.parent.mkdir(parents=True, exist_ok=True)
-        txt_path.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
-        return True
-
-
-def _is_garbled_pdf_text(text: str) -> bool:
-    """Detect broken ToUnicode PDF font encodings (e.g. scrambled symbols in body pages)."""
-    if len(text) < 2000:
-        return False
-    # Inspect the middle body to skip clean cover/copyright pages
-    start = len(text) // 4
-    end = (len(text) * 3) // 4
-    sample = text[start:end]
-    non_ws = [ch for ch in sample if not ch.isspace()]
-    if len(non_ws) < 1000:
-        return False
-    alpha = sum(1 for ch in non_ws if ch.isalpha())
-    punct_noise = sum(
-        1 for ch in non_ws if not ch.isalnum() and ch not in ".,-:/()%"
-    )
-    if punct_noise / len(non_ws) > 0.18:
-        return True
-    if alpha / len(non_ws) < 0.45:
-        return True
-    # Check ratio of normal >=3-letter alphabetic words vs all whitespace tokens
-    tokens = sample.split()
-    if len(tokens) > 200:
-        clean_words = sum(
-            1
-            for tok in tokens
-            if re.fullmatch(r"[A-Za-z\u00c0-\u024f\u0400-\u04ff]{3,}[.,;:!?)]?", tok)
+        subprocess.run(  # noqa: S603
+            [git_bin, "-C", str(ctx.raw_dir), "checkout"],
+            capture_output=True,
+            text=True,
+            timeout=max(ctx.timeout * 3, 60),
+            check=True,
         )
-        if clean_words / len(tokens) < 0.25:
-            return True
-    return False
 
-
-def _extract_pdf_to_text(pdf_path: Path, txt_path: Path) -> bool:
-    pdftotext = shutil.which("pdftotext")
-    if not pdftotext:
-        return False
-    txt_path.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        [pdftotext, "-layout", str(pdf_path), str(txt_path)],
+    commit_proc = subprocess.run(  # noqa: S603
+        [git_bin, "-C", str(ctx.raw_dir), "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
-        check=False,
+        check=True,
     )
-    if proc.returncode == 0 and txt_path.exists():
-        # Fall back to local OCR for scanned PDFs or broken ToUnicode font maps
-        needs_ocr = txt_path.stat().st_size < 500 and pdf_path.stat().st_size > 200_000
-        if not needs_ocr and pdf_path.stat().st_size > 200_000:
-            extracted = txt_path.read_text(encoding="utf-8", errors="ignore")
-            needs_ocr = _is_garbled_pdf_text(extracted)
-        if needs_ocr:
-            dpi = 220 if pdf_path.stat().st_size < 15_000_000 else 150
-            if _ocr_pdf_to_text(pdf_path, txt_path, dpi=dpi):
-                return True
-        return True
-    return False
+    git_commit = commit_proc.stdout.strip()
+    text_count = _extract_git_texts(ctx.raw_dir, ctx.text_dir)
+    _, raw_count, _ = _hash_directory(ctx.raw_dir)
+    digest, _, text_bytes = _hash_directory(ctx.text_dir)
+    return {
+        "fetch_type": "git",
+        "status": "fetched",
+        "fetched_at": ctx.now_iso,
+        "raw_files": raw_count,
+        "text_files": text_count,
+        "text_bytes": text_bytes,
+        "sha256": digest,
+        "git_commit": git_commit,
+        "urls": [repo_url],
+    }
 
 
-def _extract_git_texts(raw_dir: Path, text_dir: Path) -> int:
-    if text_dir.exists():
-        shutil.rmtree(text_dir)
-    text_dir.mkdir(parents=True, exist_ok=True)
-    count = 0
-    for path in sorted(p for p in raw_dir.rglob("*") if p.is_file()):
-        if ".git" in path.parts:
-            continue
-        if path.suffix.lower() not in TEXT_REPO_EXTENSIONS:
-            continue
-        if path.stat().st_size > MAX_REPO_TEXT_BYTES:
-            continue
-        rel = path.relative_to(raw_dir)
-        dest = text_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, dest)
-        count += 1
-    return count
+def _stage_installer_archives(
+    ctx: _FetchContext,
+    urls: list[str],
+    unpack_dir: Path,
+) -> tuple[list[str], int]:
+    existing_raws = (
+        sorted(p for p in ctx.raw_dir.iterdir() if p.is_file()) if ctx.raw_dir.exists() else []
+    )
+    if ctx.reextract and existing_raws and not ctx.force:
+        for fpath in existing_raws:
+            shutil.copy2(fpath, unpack_dir / fpath.name)
+        return urls, len(existing_raws)
+
+    if ctx.raw_dir.exists():
+        shutil.rmtree(ctx.raw_dir)
+    ctx.raw_dir.mkdir(parents=True, exist_ok=True)
+    fetched_urls: list[str] = []
+    for idx, url in enumerate(urls, start=1):
+        data, _ = _download_bytes(url, timeout=max(ctx.timeout, 180))
+        fetched_urls.append(url)
+        detected_ext = _detect_extension(data)
+        fname = _safe_filename(url, detected_ext, idx)
+        if Path(fname).suffix.lower() not in ARCHIVE_EXTENSIONS and detected_ext:
+            fname = f"{Path(fname).stem}_{idx:02d}{detected_ext}"
+        elif (ctx.raw_dir / fname).exists():
+            fname = f"{Path(fname).stem}_{idx:02d}{Path(fname).suffix}"
+        fpath = ctx.raw_dir / fname
+        fpath.write_bytes(data)
+        shutil.copy2(fpath, unpack_dir / fname)
+    return fetched_urls, len(fetched_urls)
 
 
-def _unpack_archive(archive_path: Path, out_dir: Path) -> bool:
-    """Unpack EXE/MSI/ZIP/CAB/CHM into out_dir using available system extractors."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ext = archive_path.suffix.lower()
+def _fetch_installer_source(ctx: _FetchContext, urls: list[str]) -> dict[str, Any]:
+    if not ctx.force and not ctx.reextract:
+        cached = _cached_result(ctx, urls)
+        if cached is not None:
+            return cached
 
-    # Try Inno Setup extractor first for .exe if available
-    inno = shutil.which("innoextract")
-    if ext == ".exe" and inno:
-        proc = subprocess.run(
-            [inno, "-s", "-d", str(out_dir), str(archive_path)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        if proc.returncode == 0 and any(out_dir.iterdir()):
-            return True
+    unpack_dir = ctx.root / "raw" / "_unpack" / ctx.source_id
+    if unpack_dir.exists():
+        shutil.rmtree(unpack_dir)
+    unpack_dir.mkdir(parents=True, exist_ok=True)
 
-    if ext == ".cab":
-        cabex = shutil.which("cabextract")
-        if cabex:
-            proc = subprocess.run(
-                [cabex, "-q", "-d", str(out_dir), str(archive_path)],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-            if proc.returncode == 0 and any(out_dir.iterdir()):
-                return True
-
-    sevenz = shutil.which("7z") or shutil.which("7zz")
-    if sevenz:
-        proc = subprocess.run(
-            [sevenz, "x", "-y", "-bd", f"-o{out_dir}", str(archive_path)],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-        if any(out_dir.iterdir()):
-            return True
-
-    if ext == ".zip":
-        unzip = shutil.which("unzip")
-        if unzip:
-            proc = subprocess.run(
-                [unzip, "-qo", str(archive_path), "-d", str(out_dir)],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-            if proc.returncode == 0 and any(out_dir.iterdir()):
-                return True
-
-    return False
-
-
-def _extract_docs_from_tree(src_dir: Path, text_dir: Path, *, max_depth: int = 3) -> int:
-    """Recursively unpack nested CHM/CAB/MSI/ZIP and extract PDF/HTML/MD/TXT docs."""
-    work_root = src_dir / "_nested_unpack"
-    frontier = [src_dir]
-    visited_archives: set[Path] = set()
-
-    for depth in range(max_depth):
-        next_frontier: list[Path] = []
-        for folder in frontier:
-            for item in sorted(p for p in folder.rglob("*") if p.is_file()):
-                if "_nested_unpack" in item.parts and depth == 0:
-                    continue
-                if item.suffix.lower() in ARCHIVE_EXTENSIONS and item not in visited_archives:
-                    visited_archives.add(item)
-                    dest = work_root / f"d{depth}_{item.stem}"
-                    if _unpack_archive(item, dest):
-                        next_frontier.append(dest)
-        if not next_frontier:
-            break
-        frontier = next_frontier
-
-    if text_dir.exists():
-        shutil.rmtree(text_dir)
-    text_dir.mkdir(parents=True, exist_ok=True)
-
-    text_count = 0
-    seen_rel: set[str] = set()
-    for path in sorted(p for p in src_dir.rglob("*") if p.is_file()):
-        ext = path.suffix.lower()
-        name_low = path.name.lower()
-        # Skip license/uninstall boilerplate or huge binaries
-        if path.stat().st_size > 15 * 1024 * 1024 and ext != ".pdf":
-            continue
-        rel = path.relative_to(src_dir)
-        # Compact path if inside _nested_unpack
-        rel_str = rel.as_posix().replace("_nested_unpack/", "")
-        if rel_str in seen_rel:
-            continue
-
-        if ext == ".pdf":
-            dest = text_dir / Path(rel_str).with_suffix(".txt")
-            if _extract_pdf_to_text(path, dest) and dest.stat().st_size > 100:
-                seen_rel.add(rel_str)
-                text_count += 1
-        elif ext in (".html", ".htm"):
-            # Skip tiny index/frame stubs
-            raw_html = path.read_text(encoding="utf-8", errors="replace")
-            cleaned = html_to_text(raw_html)
-            if len(cleaned.strip()) < 80:
-                continue
-            dest = text_dir / Path(rel_str).with_suffix(".txt")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(cleaned, encoding="utf-8")
-            seen_rel.add(rel_str)
-            text_count += 1
-        elif ext in TEXT_REPO_EXTENSIONS and not name_low.startswith(("eula", "license", "notice")):
-            if path.stat().st_size > MAX_REPO_TEXT_BYTES or path.stat().st_size < 10:
-                continue
-            dest = text_dir / rel_str
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, dest)
-            seen_rel.add(rel_str)
-            text_count += 1
-
-    if work_root.exists():
-        shutil.rmtree(work_root)
-    return text_count
-
-
-def _extract_local_manual(local_dir: Path, text_dir: Path) -> tuple[int, int]:
-    if text_dir.exists():
-        shutil.rmtree(text_dir)
-    if not local_dir.exists():
-        return 0, 0
-    raw_files = sum(1 for p in local_dir.rglob("*") if p.is_file())
-    if raw_files == 0:
-        return 0, 0
-    # Copy to temp unpack dir so local_dir stays untouched when unpacking EXE/CHM/ZIP
-    unpack_tmp = local_dir.parent.parent / "_unpack" / f"local_{local_dir.name}"
-    if unpack_tmp.exists():
-        shutil.rmtree(unpack_tmp)
-    shutil.copytree(local_dir, unpack_tmp)
     try:
-        text_files = _extract_docs_from_tree(unpack_tmp, text_dir)
+        fetched_urls, raw_count = _stage_installer_archives(ctx, urls, unpack_dir)
+        text_count = _extract_docs_from_tree(unpack_dir, ctx.text_dir)
     finally:
-        if unpack_tmp.exists():
-            shutil.rmtree(unpack_tmp)
-    return raw_files, text_files
+        if unpack_dir.exists():
+            shutil.rmtree(unpack_dir)
+
+    if text_count == 0:
+        raise RuntimeError(
+            f"{ctx.source_id}: downloaded {raw_count} archive(s), but extracted 0 doc files "
+            "(installer format may require `innoextract` or custom unpacker)"
+        )
+    digest, _, text_bytes = _hash_directory(ctx.text_dir)
+    return {
+        "fetch_type": "installer-extract",
+        "status": "fetched",
+        "fetched_at": ctx.now_iso,
+        "raw_files": raw_count,
+        "text_files": text_count,
+        "text_bytes": text_bytes,
+        "sha256": digest,
+        "urls": fetched_urls,
+    }
 
 
-def fetch_source(
+def _write_confluence_batch(
+    payload: dict[str, Any],
+    origin: str,
+    fallback_url: str,
+    text_dir: Path,
+) -> tuple[int, str | None]:
+    written = 0
+    for item in payload.get("results", []):
+        pid = str(item.get("id", "")).strip()
+        title = str(item.get("title", "")).strip()
+        storage = item.get("body", {}).get("storage", {}).get("value", "")
+        cleaned = html_to_text(storage)
+        if len(cleaned.strip()) < MIN_CONFLUENCE_PAGE_CHARS:
+            continue
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", title).strip("_")[:80] or pid
+        out_file = text_dir / f"{pid}_{slug}.txt"
+        web_ui = item.get("_links", {}).get("webui", "")
+        src_link = f"{origin}/wiki{web_ui}" if web_ui else fallback_url
+        out_file.write_text(
+            f"TITLE: {title}\nSOURCE_URL: {src_link}\n\n{cleaned}",
+            encoding="utf-8",
+        )
+        written += 1
+
+    nxt_rel = payload.get("_links", {}).get("next")
+    if not nxt_rel:
+        return written, None
+    next_url = urllib.parse.urljoin(origin + "/wiki/", nxt_rel.lstrip("/"))
+    if "/wiki/rest/" not in next_url and nxt_rel.startswith("/rest/"):
+        next_url = f"{origin}/wiki{nxt_rel}"
+    return written, next_url
+
+
+def _fetch_confluence_source(ctx: _FetchContext, urls: list[str]) -> dict[str, Any]:
+    if not ctx.force:
+        cached = _cached_result(ctx, urls)
+        if cached is not None:
+            return cached
+
+    if ctx.raw_dir.exists():
+        shutil.rmtree(ctx.raw_dir)
+    if ctx.text_dir.exists():
+        shutil.rmtree(ctx.text_dir)
+    ctx.raw_dir.mkdir(parents=True, exist_ok=True)
+    ctx.text_dir.mkdir(parents=True, exist_ok=True)
+
+    base_api = urls[0]
+    parsed = urllib.parse.urlparse(base_api)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    next_url: str | None = base_api
+    raw_count = 0
+    text_count = 0
+    fetched_urls: list[str] = []
+    max_batches = 6  # up to ~300 pages
+
+    for batch_idx in range(1, max_batches + 1):
+        if next_url is None:
+            break
+        data, _ = _download_bytes(next_url, timeout=max(ctx.timeout, 30))
+        fetched_urls.append(next_url)
+        (ctx.raw_dir / f"batch_{batch_idx:02d}.json").write_bytes(data)
+        raw_count += 1
+        payload = json.loads(data.decode("utf-8", errors="replace"))
+        batch_written, next_url = _write_confluence_batch(payload, origin, next_url, ctx.text_dir)
+        text_count += batch_written
+
+    if text_count == 0:
+        raise RuntimeError(f"{ctx.source_id}: Confluence API returned 0 readable pages")
+    digest, _, text_bytes = _hash_directory(ctx.text_dir)
+    return {
+        "fetch_type": "confluence-public",
+        "status": "fetched",
+        "fetched_at": ctx.now_iso,
+        "raw_files": raw_count,
+        "text_files": text_count,
+        "text_bytes": text_bytes,
+        "sha256": digest,
+        "urls": fetched_urls[:1],
+    }
+
+
+def _fetch_single_web_url(
+    ctx: _FetchContext,
+    idx: int,
+    url: str,
+) -> tuple[str | None, int, int, str | None]:
+    try:
+        data, _ = _download_bytes(url, timeout=ctx.timeout)
+        if ctx.fetch_type == "pdf":
+            fname = _safe_filename(url, ".pdf", idx)
+            if "?" in url:
+                q_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", urllib.parse.urlparse(url).query).strip(
+                    "_"
+                )
+                if q_slug:
+                    fname = f"{idx:02d}_{q_slug}.pdf"
+            pdf_path = ctx.raw_dir / fname
+            pdf_path.write_bytes(data)
+            txt_path = ctx.text_dir / Path(fname).with_suffix(".txt")
+            t_ok = 1 if _extract_pdf_to_text(pdf_path, txt_path) else 0
+            return url, 1, t_ok, None
+        if ctx.fetch_type == "html-pdf-index":
+            page_html = data.decode("utf-8", errors="replace")
+            pdf_matches = re.findall(
+                r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']',
+                page_html,
+                flags=re.IGNORECASE,
+            )
+            if not pdf_matches:
+                return None, 0, 0, f"no PDF link found on {url}"
+            pdf_url = urllib.parse.urljoin(url, pdf_matches[0])
+            pdf_bytes, _ = _download_bytes(pdf_url, timeout=max(ctx.timeout, 30))
+            fname = _safe_filename(pdf_url, ".pdf", idx)
+            pdf_path = ctx.raw_dir / fname
+            pdf_path.write_bytes(pdf_bytes)
+            txt_path = ctx.text_dir / Path(fname).with_suffix(".txt")
+            t_ok = 1 if _extract_pdf_to_text(pdf_path, txt_path) else 0
+            return pdf_url, 1, t_ok, None
+        # html
+        fname = _safe_filename(url, ".html", idx)
+        if "?" in url:
+            q_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", urllib.parse.urlparse(url).query).strip("_")
+            if q_slug:
+                fname = f"{Path(fname).stem}_{q_slug}.html"
+        html_path = ctx.raw_dir / fname
+        html_path.write_bytes(data)
+        txt_path = ctx.text_dir / Path(fname).with_suffix(".txt")
+        txt_path.write_text(
+            f"SOURCE_URL: {url}\n\n" + html_to_text(data.decode("utf-8", errors="replace")),
+            encoding="utf-8",
+        )
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        http.client.HTTPException,
+        urllib.error.URLError,
+        subprocess.SubprocessError,
+    ) as exc:
+        return None, 0, 0, f"{url}: {exc}"
+    else:
+        return url, 1, 1, None
+
+
+def _fetch_web_source(ctx: _FetchContext, urls: list[str]) -> dict[str, Any]:
+    if not ctx.force:
+        cached = _cached_result(ctx, urls)
+        if cached is not None:
+            return cached
+
+    if ctx.raw_dir.exists():
+        shutil.rmtree(ctx.raw_dir)
+    if ctx.text_dir.exists():
+        shutil.rmtree(ctx.text_dir)
+    ctx.raw_dir.mkdir(parents=True, exist_ok=True)
+    ctx.text_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_count = 0
+    text_count = 0
+    fetched_urls: list[str] = []
+    errors: list[str] = []
+
+    indexed_urls = list(enumerate(urls, start=1))
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(6, max(1, len(indexed_urls)))
+    ) as pool:
+        results = pool.map(
+            lambda item: _fetch_single_web_url(ctx, item[0], item[1]),
+            indexed_urls,
+        )
+        for res_url, r_inc, t_inc, err in results:
+            if res_url is not None:
+                fetched_urls.append(res_url)
+            raw_count += r_inc
+            text_count += t_inc
+            if err is not None:
+                errors.append(err)
+
+    if raw_count == 0:
+        raise RuntimeError("; ".join(errors) if errors else "no files downloaded")
+    if errors:
+        print(
+            f"  [WARN] {ctx.source_id}: {len(errors)}/{len(urls)} URL(s) skipped: {errors[0]}",
+            file=sys.stderr,
+        )
+
+    digest, _, text_bytes = _hash_directory(ctx.text_dir)
+    return {
+        "fetch_type": ctx.fetch_type,
+        "status": "fetched" if not errors else "partial",
+        "fetched_at": ctx.now_iso,
+        "raw_files": raw_count,
+        "text_files": text_count,
+        "text_bytes": text_bytes,
+        "sha256": digest,
+        "urls": fetched_urls,
+    }
+
+
+def fetch_source(  # noqa: PLR0913
     root: Path,
     source_id: str,
     meta: dict[str, Any],
@@ -535,615 +510,36 @@ def fetch_source(
     if fetch_type not in VALID_FETCH_TYPES:
         raise ValueError(f"{source_id}: unsupported fetch_type '{fetch_type}'")
 
-    raw_dir = root / "raw" / source_id
-    text_dir = root / "raw" / "_text" / source_id
-    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ctx = _FetchContext(
+        root=root,
+        source_id=source_id,
+        fetch_type=fetch_type,
+        raw_dir=root / "raw" / source_id,
+        text_dir=root / "raw" / "_text" / source_id,
+        now_iso=dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        force=force,
+        reextract=reextract,
+        timeout=timeout,
+    )
+    local_dir = root / "raw" / "local" / source_id
 
     if fetch_type == "manual-local":
-        local_dir = root / "raw" / "local" / source_id
-        raw_count, text_count = _extract_local_manual(local_dir, text_dir)
-        digest, _, text_bytes = _hash_directory(text_dir)
-        return {
-            "fetch_type": fetch_type,
-            "status": "local-present" if raw_count > 0 else "manual-local",
-            "fetched_at": now_iso,
-            "raw_files": raw_count,
-            "text_files": text_count,
-            "text_bytes": text_bytes,
-            "sha256": digest,
-            "urls": [str(meta.get("url", ""))],
-        }
+        return _fetch_local_entry(ctx, local_dir, meta, empty_status="manual-local")
 
     # Allow manual local override for any source if the user dropped files into raw/local/<id>/
-    local_override_dir = root / "raw" / "local" / source_id
-    if local_override_dir.exists() and any(p.is_file() for p in local_override_dir.rglob("*")):
-        raw_count, text_count = _extract_local_manual(local_override_dir, text_dir)
-        digest, _, text_bytes = _hash_directory(text_dir)
-        return {
-            "fetch_type": fetch_type,
-            "status": "local-present",
-            "fetched_at": now_iso,
-            "raw_files": raw_count,
-            "text_files": text_count,
-            "text_bytes": text_bytes,
-            "sha256": digest,
-            "urls": [str(meta.get("url", ""))],
-        }
+    if local_dir.exists() and any(p.is_file() for p in local_dir.rglob("*")):
+        return _fetch_local_entry(ctx, local_dir, meta, empty_status="local-present")
 
     urls = [str(u) for u in meta.get("fetch_urls", [])]
     if not urls and meta.get("url"):
         urls = [str(meta["url"])]
+    if not urls:
+        raise ValueError(f"{source_id}: no fetch URL configured for fetch_type '{fetch_type}'")
 
     if fetch_type == "git":
-        repo_url = urls[0]
-        valid_repo = False
-        if raw_dir.exists() and (raw_dir / ".git").exists():
-            chk = subprocess.run(
-                ["git", "-C", str(raw_dir), "rev-parse", "--verify", "HEAD"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            valid_repo = chk.returncode == 0
-
-        if valid_repo:
-            if force:
-                subprocess.run(
-                    ["git", "-C", str(raw_dir), "pull", "--ff-only"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-        else:
-            if raw_dir.exists():
-                shutil.rmtree(raw_dir)
-            raw_dir.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--filter=blob:none",
-                    "--no-checkout",
-                    repo_url,
-                    str(raw_dir),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=max(timeout * 3, 60),
-                check=True,
-            )
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(raw_dir),
-                    "sparse-checkout",
-                    "set",
-                    "--no-cone",
-                    "*.md",
-                    "*.markdown",
-                    "*.txt",
-                    "*.rst",
-                    "*.adoc",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            )
-            subprocess.run(
-                ["git", "-C", str(raw_dir), "checkout"],
-                capture_output=True,
-                text=True,
-                timeout=max(timeout * 3, 60),
-                check=True,
-            )
-        commit_proc = subprocess.run(
-            ["git", "-C", str(raw_dir), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        git_commit = commit_proc.stdout.strip()
-        text_count = _extract_git_texts(raw_dir, text_dir)
-        _, raw_count, _ = _hash_directory(raw_dir)
-        digest, _, text_bytes = _hash_directory(text_dir)
-        return {
-            "fetch_type": fetch_type,
-            "status": "fetched",
-            "fetched_at": now_iso,
-            "raw_files": raw_count,
-            "text_files": text_count,
-            "text_bytes": text_bytes,
-            "sha256": digest,
-            "git_commit": git_commit,
-            "urls": [repo_url],
-        }
-
+        return _fetch_git_source(ctx, urls[0])
     if fetch_type == "installer-extract":
-        if raw_dir.exists() and text_dir.exists() and not force and not reextract:
-            digest, text_count, text_bytes = _hash_directory(text_dir)
-            _, raw_count, _ = _hash_directory(raw_dir)
-            if raw_count > 0 and text_count > 0:
-                return {
-                    "fetch_type": fetch_type,
-                    "status": "fetched",
-                    "fetched_at": now_iso,
-                    "raw_files": raw_count,
-                    "text_files": text_count,
-                    "text_bytes": text_bytes,
-                    "sha256": digest,
-                    "urls": urls,
-                }
-        unpack_dir = root / "raw" / "_unpack" / source_id
-        if unpack_dir.exists():
-            shutil.rmtree(unpack_dir)
-        unpack_dir.mkdir(parents=True, exist_ok=True)
-
-        fetched_urls: list[str] = []
-        raw_count = 0
-        try:
-            existing_raws = sorted(p for p in raw_dir.iterdir() if p.is_file()) if raw_dir.exists() else []
-            if reextract and existing_raws and not force:
-                for fpath in existing_raws:
-                    raw_count += 1
-                    shutil.copy2(fpath, unpack_dir / fpath.name)
-                fetched_urls = urls
-            else:
-                if raw_dir.exists():
-                    shutil.rmtree(raw_dir)
-                raw_dir.mkdir(parents=True, exist_ok=True)
-                for idx, url in enumerate(urls, start=1):
-                    data, _ = _download_bytes(url, timeout=max(timeout, 180))
-                    fetched_urls.append(url)
-                    detected_ext = _detect_extension(data)
-                    fname = _safe_filename(url, detected_ext, idx)
-                    if Path(fname).suffix.lower() not in ARCHIVE_EXTENSIONS and detected_ext:
-                        fname = f"{Path(fname).stem}_{idx:02d}{detected_ext}"
-                    elif (raw_dir / fname).exists():
-                        fname = f"{Path(fname).stem}_{idx:02d}{Path(fname).suffix}"
-                    fpath = raw_dir / fname
-                    fpath.write_bytes(data)
-                    raw_count += 1
-                    shutil.copy2(fpath, unpack_dir / fname)
-            text_count = _extract_docs_from_tree(unpack_dir, text_dir)
-        finally:
-            if unpack_dir.exists():
-                shutil.rmtree(unpack_dir)
-
-        if text_count == 0:
-            raise RuntimeError(
-                f"{source_id}: downloaded {raw_count} archive(s), but extracted 0 doc files "
-                "(installer format may require `innoextract` or custom unpacker)"
-            )
-        digest, _, text_bytes = _hash_directory(text_dir)
-        return {
-            "fetch_type": fetch_type,
-            "status": "fetched",
-            "fetched_at": now_iso,
-            "raw_files": raw_count,
-            "text_files": text_count,
-            "text_bytes": text_bytes,
-            "sha256": digest,
-            "urls": fetched_urls,
-        }
-
+        return _fetch_installer_source(ctx, urls)
     if fetch_type == "confluence-public":
-        if raw_dir.exists() and text_dir.exists() and not force:
-            digest, text_count, text_bytes = _hash_directory(text_dir)
-            _, raw_count, _ = _hash_directory(raw_dir)
-            if raw_count > 0 and text_count > 0:
-                return {
-                    "fetch_type": fetch_type,
-                    "status": "fetched",
-                    "fetched_at": now_iso,
-                    "raw_files": raw_count,
-                    "text_files": text_count,
-                    "text_bytes": text_bytes,
-                    "sha256": digest,
-                    "urls": urls,
-                }
-        if raw_dir.exists():
-            shutil.rmtree(raw_dir)
-        if text_dir.exists():
-            shutil.rmtree(text_dir)
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        text_dir.mkdir(parents=True, exist_ok=True)
-
-        base_api = urls[0]
-        parsed = urllib.parse.urlparse(base_api)
-        origin = f"{parsed.scheme}://{parsed.netloc}"
-        next_url: str | None = base_api
-        raw_count = 0
-        text_count = 0
-        fetched_urls: list[str] = []
-        max_batches = 6  # up to ~300 pages
-
-        for batch_idx in range(1, max_batches + 1):
-            if not next_url:
-                break
-            data, _ = _download_bytes(next_url, timeout=max(timeout, 30))
-            fetched_urls.append(next_url)
-            (raw_dir / f"batch_{batch_idx:02d}.json").write_bytes(data)
-            raw_count += 1
-            payload = json.loads(data.decode("utf-8", errors="replace"))
-            for item in payload.get("results", []):
-                pid = str(item.get("id", "")).strip()
-                title = str(item.get("title", "")).strip()
-                storage = item.get("body", {}).get("storage", {}).get("value", "")
-                cleaned = html_to_text(storage)
-                if len(cleaned.strip()) < 60:
-                    continue
-                slug = re.sub(r"[^A-Za-z0-9._-]+", "_", title).strip("_")[:80] or pid
-                out_file = text_dir / f"{pid}_{slug}.txt"
-                web_ui = item.get("_links", {}).get("webui", "")
-                src_link = f"{origin}/wiki{web_ui}" if web_ui else next_url
-                out_file.write_text(
-                    f"TITLE: {title}\nSOURCE_URL: {src_link}\n\n{cleaned}",
-                    encoding="utf-8",
-                )
-                text_count += 1
-            nxt_rel = payload.get("_links", {}).get("next")
-            if nxt_rel:
-                next_url = urllib.parse.urljoin(origin + "/wiki/", nxt_rel.lstrip("/"))
-                if "/wiki/rest/" not in next_url and nxt_rel.startswith("/rest/"):
-                    next_url = f"{origin}/wiki{nxt_rel}"
-            else:
-                next_url = None
-
-        if text_count == 0:
-            raise RuntimeError(f"{source_id}: Confluence API returned 0 readable pages")
-        digest, _, text_bytes = _hash_directory(text_dir)
-        return {
-            "fetch_type": fetch_type,
-            "status": "fetched",
-            "fetched_at": now_iso,
-            "raw_files": raw_count,
-            "text_files": text_count,
-            "text_bytes": text_bytes,
-            "sha256": digest,
-            "urls": fetched_urls[:1],
-        }
-
-    # pdf, html, or html-pdf-index
-    if raw_dir.exists() and text_dir.exists() and not force:
-        digest, text_count, text_bytes = _hash_directory(text_dir)
-        _, raw_count, _ = _hash_directory(raw_dir)
-        if raw_count > 0 and text_count > 0:
-            return {
-                "fetch_type": fetch_type,
-                "status": "fetched",
-                "fetched_at": now_iso,
-                "raw_files": raw_count,
-                "text_files": text_count,
-                "text_bytes": text_bytes,
-                "sha256": digest,
-                "urls": urls,
-            }
-
-    if raw_dir.exists():
-        shutil.rmtree(raw_dir)
-    if text_dir.exists():
-        shutil.rmtree(text_dir)
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    text_dir.mkdir(parents=True, exist_ok=True)
-
-    def _fetch_one(idx_url: tuple[int, str]) -> tuple[str | None, int, int, str | None]:
-        idx, url = idx_url
-        try:
-            data, _ = _download_bytes(url, timeout=timeout)
-            if fetch_type == "pdf":
-                fname = _safe_filename(url, ".pdf", idx)
-                if "?" in url:
-                    q_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", urllib.parse.urlparse(url).query).strip("_")
-                    if q_slug:
-                        fname = f"{idx:02d}_{q_slug}.pdf"
-                pdf_path = raw_dir / fname
-                pdf_path.write_bytes(data)
-                txt_path = text_dir / Path(fname).with_suffix(".txt")
-                t_ok = 1 if _extract_pdf_to_text(pdf_path, txt_path) else 0
-                return url, 1, t_ok, None
-            if fetch_type == "html-pdf-index":
-                page_html = data.decode("utf-8", errors="replace")
-                pdf_matches = re.findall(r'href=["\']([^"\']+\.pdf(?:\?[^"\']*)?)["\']', page_html, flags=re.IGNORECASE)
-                if not pdf_matches:
-                    return None, 0, 0, f"no PDF link found on {url}"
-                pdf_url = urllib.parse.urljoin(url, pdf_matches[0])
-                pdf_bytes, _ = _download_bytes(pdf_url, timeout=max(timeout, 30))
-                fname = _safe_filename(pdf_url, ".pdf", idx)
-                pdf_path = raw_dir / fname
-                pdf_path.write_bytes(pdf_bytes)
-                txt_path = text_dir / Path(fname).with_suffix(".txt")
-                t_ok = 1 if _extract_pdf_to_text(pdf_path, txt_path) else 0
-                return pdf_url, 1, t_ok, None
-            # html
-            fname = _safe_filename(url, ".html", idx)
-            # Avoid filename collisions across same leaf names (e.g. index.php?title=...)
-            if "?" in url:
-                q_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", urllib.parse.urlparse(url).query).strip("_")
-                if q_slug:
-                    fname = f"{Path(fname).stem}_{q_slug}.html"
-            html_path = raw_dir / fname
-            html_path.write_bytes(data)
-            txt_path = text_dir / Path(fname).with_suffix(".txt")
-            txt_path.write_text(
-                f"SOURCE_URL: {url}\n\n" + html_to_text(data.decode("utf-8", errors="replace")),
-                encoding="utf-8",
-            )
-            return url, 1, 1, None
-        except Exception as exc:
-            return None, 0, 0, f"{url}: {exc}"
-
-    raw_count = 0
-    text_count = 0
-    fetched_urls: list[str] = []
-    errors: list[str] = []
-
-    indexed_urls = list(enumerate(urls, start=1))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(indexed_urls)))) as pool:
-        for res_url, r_inc, t_inc, err in pool.map(_fetch_one, indexed_urls):
-            if res_url:
-                fetched_urls.append(res_url)
-            raw_count += r_inc
-            text_count += t_inc
-            if err:
-                errors.append(err)
-
-    if raw_count == 0:
-        raise RuntimeError("; ".join(errors) if errors else "no files downloaded")
-    if errors:
-        print(f"  [WARN] {source_id}: {len(errors)}/{len(urls)} URL(s) skipped: {errors[0]}", file=sys.stderr)
-
-    digest, _, text_bytes = _hash_directory(text_dir)
-    return {
-        "fetch_type": fetch_type,
-        "status": "fetched" if not errors else "partial",
-        "fetched_at": now_iso,
-        "raw_files": raw_count,
-        "text_files": text_count,
-        "text_bytes": text_bytes,
-        "sha256": digest,
-        "urls": fetched_urls,
-    }
-
-
-def verify_source_urls(
-    sources: dict[str, dict[str, Any]],
-    *,
-    only_id: str | None = None,
-    timeout: int = 10,
-) -> list[dict[str, Any]]:
-    curl = shutil.which("curl")
-    jobs: list[tuple[str, str]] = []
-    for sid in sorted(sources.keys()):
-        if only_id and sid != only_id:
-            continue
-        meta = sources[sid]
-        fetch_type = str(meta.get("fetch_type", "manual-local"))
-        if fetch_type == "manual-local":
-            continue
-        urls = [str(u) for u in meta.get("fetch_urls", [])] or [str(meta.get("url", ""))]
-        for url in urls:
-            if url:
-                jobs.append((sid, url))
-
-    def _check_one(job: tuple[str, str]) -> dict[str, Any]:
-        sid, url = job
-        status_code: int | None = None
-        err_msg = ""
-        if curl:
-            proc = subprocess.run(
-                [
-                    curl,
-                    "-sSL",
-                    "-o",
-                    "/dev/null",
-                    "-w",
-                    "%{http_code}",
-                    "--connect-timeout",
-                    str(min(timeout, 6)),
-                    "--max-time",
-                    str(timeout),
-                    "-A",
-                    USER_AGENT,
-                    "--range",
-                    "0-255",
-                    url,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            code_str = proc.stdout.strip()
-            if code_str.isdigit() and int(code_str) > 0:
-                status_code = int(code_str)
-                if status_code >= 400:
-                    err_msg = f"HTTP {status_code}"
-            else:
-                err_msg = proc.stderr.strip() or f"curl exit {proc.returncode}"
-        else:
-            for method in ("HEAD", "GET"):
-                req = urllib.request.Request(
-                    url,
-                    method=method,
-                    headers={"User-Agent": USER_AGENT, "Range": "bytes=0-64"},
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
-                        status_code = resp.status
-                        err_msg = ""
-                        break
-                except urllib.error.HTTPError as exc:
-                    status_code = exc.code
-                    err_msg = str(exc)
-                    if method == "HEAD" and exc.code in (403, 405, 501):
-                        continue
-                    break
-                except Exception as exc:
-                    err_msg = str(exc)
-                    break
-        return {
-            "id": sid,
-            "url": url,
-            "ok": status_code is not None and 200 <= status_code < 400,
-            "status": status_code,
-            "error": err_msg,
-        }
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(_check_one, jobs))
-    return results
-
-
-def refs_status(root: Path, sources: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    lock = load_lockfile(root)
-    rows: list[dict[str, Any]] = []
-    for sid in sorted(sources.keys()):
-        meta = sources[sid]
-        fetch_type = str(meta.get("fetch_type", "manual-local"))
-        lock_entry = lock.get(sid, {})
-        text_dir = root / "raw" / "_text" / sid
-        cur_digest, cur_files, cur_bytes = _hash_directory(text_dir)
-
-        if fetch_type == "manual-local":
-            cache_state = "local-present" if cur_files > 0 else "manual-local"
-        elif cur_files == 0:
-            cache_state = "missing"
-        elif lock_entry.get("sha256") and lock_entry["sha256"] != cur_digest:
-            cache_state = "hash-mismatch"
-        else:
-            cache_state = "cached"
-
-        rows.append(
-            {
-                "id": sid,
-                "access": meta.get("access", ""),
-                "fetch_type": fetch_type,
-                "lock_status": lock_entry.get("status", "unlocked"),
-                "cache_state": cache_state,
-                "text_files": cur_files,
-                "text_kb": round(cur_bytes / 1024.0, 1),
-            }
-        )
-    return rows
-
-
-def probe_download_links(url: str, pattern: str | None = None, timeout: int = 15) -> list[str]:
-    """Fetch a vendor download page and return resolved links matching downloadable artifacts."""
-    data, _ = _download_bytes(url, timeout=timeout)
-    page_html = data.decode("utf-8", errors="replace")
-    default_rx = r"\.(pdf|exe|msi|zip|7z|chm)(?:\?|$)"
-    rx = re.compile(pattern or default_rx, re.IGNORECASE)
-    found: set[str] = set()
-    for href in re.findall(r'href=["\']([^"\']+)["\']', page_html, flags=re.IGNORECASE):
-        full = urllib.parse.urljoin(url, href.strip())
-        if rx.search(full):
-            found.add(full)
-    return sorted(found)
-
-
-def extract_links_from_raw(root: Path, source_id: str, pattern: str | None = None) -> list[str]:
-    """Extract resolved links from downloaded HTML files under raw/<source_id>/."""
-    raw_dir = root / "raw" / source_id
-    if not raw_dir.exists():
-        return []
-    rx = re.compile(pattern, re.IGNORECASE) if pattern else None
-    found: set[str] = set()
-    for path in sorted(raw_dir.rglob("*.html")):
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        for href in re.findall(r'href=["\']([^"\']+)["\']', text, flags=re.IGNORECASE):
-            href = href.strip()
-            if not href or href.startswith("#") or href.startswith("javascript:") or href.startswith("mailto:"):
-                continue
-            if rx and not rx.search(href):
-                continue
-            found.add(href)
-    return sorted(found)
-
-
-def refs_coverage(
-    root: Path,
-    domains: list[dict[str, Any]],
-    sources: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
-    status_by_id = {r["id"]: r for r in refs_status(root, sources)}
-    rows: list[dict[str, Any]] = []
-    for dom in domains:
-        d_id = dom["id"]
-        linked = [sid for sid, meta in sorted(sources.items()) if d_id in meta.get("domains", [])]
-        cached = [
-            sid for sid in linked if status_by_id[sid]["cache_state"] in ("cached", "local-present")
-        ]
-        total_kb = round(sum(status_by_id[sid]["text_kb"] for sid in cached), 1)
-        total_files = sum(status_by_id[sid]["text_files"] for sid in cached)
-        if not cached:
-            health = "EMPTY"
-        elif total_kb < 15.0:
-            health = "THIN"
-        else:
-            health = "OK"
-        rows.append(
-            {
-                "domain": d_id,
-                "linked_sources": len(linked),
-                "cached_sources": len(cached),
-                "text_files": total_files,
-                "text_kb": total_kb,
-                "health": health,
-                "cached_ids": cached,
-            }
-        )
-    return rows
-
-
-def search_raw_texts(
-    root: Path,
-    query: str,
-    *,
-    source_id: str | None = None,
-    limit: int = 15,
-) -> list[dict[str, Any]]:
-    text_root = root / "raw" / "_text"
-    if not text_root.exists():
-        return []
-    tokens = [tok for tok in re.findall(r"[A-Za-z0-9_]+", query.lower()) if len(tok) >= 2]
-    if not tokens:
-        return []
-
-    search_dirs = [text_root / source_id] if source_id else sorted(p for p in text_root.iterdir() if p.is_dir())
-    hits: list[dict[str, Any]] = []
-    for sdir in search_dirs:
-        if not sdir.exists():
-            continue
-        sid = sdir.name
-        for fpath in sorted(p for p in sdir.rglob("*") if p.is_file()):
-            try:
-                content = fpath.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            low = content.lower()
-            if not all(tok in low for tok in tokens):
-                continue
-            rel = fpath.relative_to(sdir).as_posix()
-            for lineno, line in enumerate(content.splitlines(), start=1):
-                llow = line.lower()
-                matched = sum(1 for tok in tokens if tok in llow)
-                if matched == len(tokens) or (len(tokens) > 1 and matched >= max(2, len(tokens) - 1)):
-                    snippet = line.strip()
-                    if len(snippet) > 180:
-                        snippet = snippet[:177] + "..."
-                    hits.append(
-                        {
-                            "source_id": sid,
-                            "file": rel,
-                            "line": lineno,
-                            "score": matched,
-                            "snippet": snippet,
-                        }
-                    )
-                    if len(hits) >= limit * 4:
-                        break
-    hits.sort(key=lambda h: (-h["score"], h["source_id"], h["file"], h["line"]))
-    return hits[:limit]
+        return _fetch_confluence_source(ctx, urls)
+    return _fetch_web_source(ctx, urls)

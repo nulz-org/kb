@@ -10,6 +10,8 @@ raw/
 logs/
 
 # Python / OS artifacts
+.venv/
+.ruff_cache/
 __pycache__/
 *.py[cod]
 .DS_Store

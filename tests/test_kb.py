@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 # Keep test runs from writing to the repository's live logs/usage.jsonl;
@@ -17,11 +18,11 @@ os.environ.setdefault("ENGINE_KB_TELEMETRY", "0")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
-import calc  # noqa: E402
-import kb  # noqa: E402
-import mcp_server  # noqa: E402
-import refs  # noqa: E402
-import telemetry  # noqa: E402
+import calc
+import kb
+import mcp_server
+import refs
+import telemetry
 
 
 def _write_fixture_kb(root: Path) -> None:
@@ -40,7 +41,7 @@ ecu_families = ["standalone", "gm_vve"]
 keywords = ["speed density", "ve", "volumetric efficiency", "map", "charge temp"]
 sources = ["ms3_tunerstudio_ref", "mit_261_ocw"]
 updated = "2026-12-03"
-summary_l0 = "Estimates trapped cylinder air mass from MAP, charge temperature, displacement, and VE."
+summary_l0 = "Estimates trapped cylinder air mass from MAP, charge temp, displacement, and VE."
 +++
 
 ## L1: Core Invariants & Equations
@@ -59,7 +60,7 @@ ecu_families = ["standalone", "bosch_motronic"]
 keywords = ["wall wetting", "x-tau", "eae", "transient", "tip-in"]
 sources = ["guzzella_onder_ice", "ms3_tunerstudio_ref"]
 updated = "2026-12-03"
-summary_l0 = "Compensates intake runner liquid film deposition and evaporation during throttle transients."
+summary_l0 = "Compensates runner liquid film deposition and evaporation on throttle transients."
 
 [[edges]]
 type = "depends_on"
@@ -112,7 +113,7 @@ ecu_families = ["all"]
 keywords = ["tip-in", "lean spike", "hesitation", "stumble", "bog"]
 sources = ["banish_engine_mgmt", "ms3_setting_up"]
 updated = "2026-12-03"
-summary_l0 = "Sharp lean lambda excursion and torque stumble immediately after rapid throttle opening."
+summary_l0 = "Sharp lean lambda excursion and torque stumble right after rapid throttle opening."
 +++
 
 ## L1: Core Invariants & Equations
@@ -144,9 +145,7 @@ class RealRepoTests(unittest.TestCase):
             text = kb.assemble_bootstrap(REPO_ROOT, prof)
             size = len(text.encode("utf-8"))
             budget = (
-                kb.BOOTSTRAP_ALL_BUDGET_BYTES
-                if prof == "all"
-                else kb.BOOTSTRAP_SINGLE_BUDGET_BYTES
+                kb.BOOTSTRAP_ALL_BUDGET_BYTES if prof == "all" else kb.BOOTSTRAP_SINGLE_BUDGET_BYTES
             )
             self.assertLessEqual(size, budget, f"Profile {prof} exceeded budget: {size} > {budget}")
             self.assertIn("Core Calibration Invariants", text)
@@ -178,7 +177,7 @@ class GraphEngineTests(unittest.TestCase):
                 "ve_airflow_model" in expanded_ids or "symptom_tip_in_lean" in expanded_ids
             )
 
-            # Impact analysis from vvt_cam_phasing -> ve_airflow_model -> wall_wetting_film -> symptom
+            # Impact chain: vvt_cam_phasing -> ve_airflow_model -> wall_wetting_film -> symptom
             imp = kb.trace_impact(root, "vvt_cam_phasing", max_depth=3)
             impacted_ids = [i["id"] for i in imp["impacted"]]
             self.assertEqual(impacted_ids[0], "ve_airflow_model")
@@ -227,7 +226,9 @@ class GraphEngineTests(unittest.TestCase):
             # Inject duplicate edge, invalid ecu_family, and double-negative ATDC sign error
             ww_path = root / "topics/04-fueling-si/wall-wetting.md"
             text = ww_path.read_text(encoding="utf-8")
-            text = text.replace('ecu_families = ["standalone", "bosch_motronic"]', 'ecu_families = ["bogus_tool"]')
+            text = text.replace(
+                'ecu_families = ["standalone", "bosch_motronic"]', 'ecu_families = ["bogus_tool"]'
+            )
             dup_edge = (
                 '\n[[edges]]\ntype = "depends_on"\ntarget = "ve_airflow_model"\n'
                 'note = "Duplicate edge test."\n+++'
@@ -239,7 +240,9 @@ class GraphEngineTests(unittest.TestCase):
             errors = kb.check_kb(root, require_fresh_build=False)
             joined = "\n".join(errors)
             self.assertIn("invalid or empty ecu_families", joined)
-            self.assertIn("duplicate edge wall_wetting_film --[depends_on]--> ve_airflow_model", joined)
+            self.assertIn(
+                "duplicate edge wall_wetting_film --[depends_on]--> ve_airflow_model", joined
+            )
             self.assertIn("double-negative ATDC angle '-15 deg ATDC'", joined)
 
 
@@ -247,7 +250,8 @@ class RefsManagerTests(unittest.TestCase):
     def test_html_to_text_and_lockfile_roundtrip(self) -> None:
         html = (
             "<html><head><style>body{color:red}</style><script>alert(1)</script></head>"
-            "<body><nav>Menu</nav><h1>Wall Wetting</h1><p>Film mass balance X and tau.</p></body></html>"
+            "<body><nav>Menu</nav><h1>Wall Wetting</h1>"
+            "<p>Film mass balance X and tau.</p></body></html>"
         )
         txt = refs.html_to_text(html)
         self.assertIn("# Wall Wetting", txt)
@@ -290,7 +294,9 @@ class RefsManagerTests(unittest.TestCase):
                     "url": "https://example.com/",
                 }
             }
-            entry = refs.fetch_source(root, "heywood_ice_fundamentals", sources["heywood_ice_fundamentals"])
+            entry = refs.fetch_source(
+                root, "heywood_ice_fundamentals", sources["heywood_ice_fundamentals"]
+            )
             self.assertEqual(entry["status"], "local-present")
             self.assertEqual(entry["text_files"], 1)
             refs.save_lockfile(root, {"heywood_ice_fundamentals": entry})
@@ -314,7 +320,9 @@ class RefsManagerTests(unittest.TestCase):
             )
             ve_path.write_text(text.replace("\n+++", bad_cit, 1), encoding="utf-8")
             errors = kb.check_kb(root, require_fresh_build=False)
-            self.assertTrue(any("citation references unknown source 'nonexistent_src'" in e for e in errors))
+            self.assertTrue(
+                any("citation references unknown source 'nonexistent_src'" in e for e in errors)
+            )
 
     def test_refs_coverage_and_zip_extraction(self) -> None:
         import zipfile
@@ -327,7 +335,9 @@ class RefsManagerTests(unittest.TestCase):
             with zipfile.ZipFile(zpath, "w") as zf:
                 zf.writestr(
                     "docs/knock.html",
-                    "<html><body><h1>Knock Windowing</h1><p>" + ("Bandpass filter calibration details. " * 4) + "</p></body></html>",
+                    "<html><body><h1>Knock Windowing</h1><p>"
+                    + ("Bandpass filter calibration details. " * 4)
+                    + "</p></body></html>",
                 )
             sources = {
                 "sample_ecu": {
@@ -342,7 +352,14 @@ class RefsManagerTests(unittest.TestCase):
             self.assertEqual(entry["text_files"], 1)
             refs.save_lockfile(root, {"sample_ecu": entry})
 
-            domains = [{"id": "05-ignition-knock", "title": "Knock", "profiles": ["si"], "summary": "Knock"}]
+            domains = [
+                {
+                    "id": "05-ignition-knock",
+                    "title": "Knock",
+                    "profiles": ["si"],
+                    "summary": "Knock",
+                }
+            ]
             cov = refs.refs_coverage(root, domains, sources)
             self.assertEqual(cov[0]["cached_sources"], 1)
             self.assertEqual(cov[0]["text_files"], 1)
@@ -350,8 +367,12 @@ class RefsManagerTests(unittest.TestCase):
             self.assertEqual(len(hits), 1)
 
     def test_garbled_pdf_text_detector(self) -> None:
-        clean = ("Internal combustion engine control calibration torque model lambda spark timing. " * 60)
-        garbled = ("?V ?E@.'[.+ !E+ $_TE.+M =. T.V_B[?E; .bI!EV?GE G3 [=. ;!V ?V _V.+ [G [_TE [=. " * 60)
+        clean = (
+            "Internal combustion engine control calibration torque model lambda spark timing. " * 60
+        )
+        garbled = (
+            "?V ?E@.'[.+ !E+ $_TE.+M =. T.V_B[?E; .bI!EV?GE G3 [=. ;!V ?V _V.+ [G [_TE [=. " * 60
+        )
         self.assertFalse(refs._is_garbled_pdf_text(clean))
         self.assertTrue(refs._is_garbled_pdf_text(garbled))
 
@@ -359,7 +380,12 @@ class RefsManagerTests(unittest.TestCase):
 class McpServerTests(unittest.TestCase):
     def test_mcp_protocol_and_tools_roundtrip(self) -> None:
         init_resp = mcp_server.handle_request(
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"},
+            },
             REPO_ROOT,
         )
         assert init_resp is not None
@@ -369,10 +395,14 @@ class McpServerTests(unittest.TestCase):
 
         # Notification returns None
         self.assertIsNone(
-            mcp_server.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}, REPO_ROOT)
+            mcp_server.handle_request(
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}, REPO_ROOT
+            )
         )
 
-        tools_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, REPO_ROOT)
+        tools_resp = mcp_server.handle_request(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, REPO_ROOT
+        )
         assert tools_resp is not None
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
         self.assertIn("engine_calibration_kb_bootstrap", tool_names)
@@ -405,7 +435,10 @@ class McpServerTests(unittest.TestCase):
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "engine_calibration_kb_search_topics", "arguments": {"query": "Bosch MG1 Aurix GPF", "limit": 3}},
+                "params": {
+                    "name": "engine_calibration_kb_search_topics",
+                    "arguments": {"query": "Bosch MG1 Aurix GPF", "limit": 3},
+                },
             },
             REPO_ROOT,
         )
@@ -418,13 +451,18 @@ class McpServerTests(unittest.TestCase):
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
-                "params": {"name": "engine_calibration_kb_diagnose_symptom", "arguments": {"symptom": "GDI HPFP rail pressure drop P0087"}},
+                "params": {
+                    "name": "engine_calibration_kb_diagnose_symptom",
+                    "arguments": {"symptom": "GDI HPFP rail pressure drop P0087"},
+                },
             },
             REPO_ROOT,
         )
         assert diag_resp is not None
         self.assertFalse(diag_resp["result"]["isError"])
-        self.assertIn("symptom_gdi_hpfp_rail_pressure_drop", diag_resp["result"]["content"][0]["text"])
+        self.assertIn(
+            "symptom_gdi_hpfp_rail_pressure_drop", diag_resp["result"]["content"][0]["text"]
+        )
 
         res_resp = mcp_server.handle_request(
             {
@@ -487,7 +525,14 @@ class CalculatorTests(unittest.TestCase):
     def test_air_mass_turbo_diesel_maf_and_torque(self) -> None:
         sd = calc.run_calculator(
             "air_mass",
-            {"cylinders": 6, "disp_l": 2.5, "map_kpa": 100.0, "ve": 0.95, "iat_c": 25.0, "rpm": 6000.0},
+            {
+                "cylinders": 6,
+                "disp_l": 2.5,
+                "map_kpa": 100.0,
+                "ve": 0.95,
+                "iat_c": 25.0,
+                "rpm": 6000.0,
+            },
         )
         maf = calc.run_calculator(
             "air_mass",
@@ -504,14 +549,22 @@ class CalculatorTests(unittest.TestCase):
 
         eoi = calc.run_calculator(
             "diesel_eoi",
-            {"rpm": 4000.0, "duration_us": 1500.0, "soi_btdc": 8.0, "iq_mg": 70.0, "air_mg_stroke": 1050.0},
+            {
+                "rpm": 4000.0,
+                "duration_us": 1500.0,
+                "soi_btdc": 8.0,
+                "iq_mg": 70.0,
+                "air_mg_stroke": 1050.0,
+            },
         )
         self.assertAlmostEqual(eoi["results"]["duration_deg"], 36.0, places=2)
         self.assertAlmostEqual(eoi["results"]["eoi_atdc_deg"], 28.0, places=2)
         self.assertEqual(eoi["results"]["eoi_status"], "high_egt_soot_risk")
         self.assertTrue(any("smoke" in w.lower() for w in eoi["warnings"]))
 
-        ms = calc.run_calculator("maf_scale", {"d_old_mm": 70.0, "d_new_mm": 80.0, "maf_old_g_s": 100.0})
+        ms = calc.run_calculator(
+            "maf_scale", {"d_old_mm": 70.0, "d_new_mm": 80.0, "maf_old_g_s": 100.0}
+        )
         self.assertAlmostEqual(ms["results"]["area_multiplier"], (80.0 / 70.0) ** 2, places=3)
 
         tp = calc.run_calculator("torque_power", {"rpm": 4000.0, "torque_nm": 300.0, "disp_l": 2.0})
@@ -535,7 +588,9 @@ class CalculatorTests(unittest.TestCase):
         for name, params in samples.items():
             res = calc.run_calculator(name, params)
             for ref in res.get("topic_refs", []):
-                self.assertIn(ref, valid_ids, f"Calculator '{name}' references unknown topic '{ref}'")
+                self.assertIn(
+                    ref, valid_ids, f"Calculator '{name}' references unknown topic '{ref}'"
+                )
 
     def test_calc_validation_and_cli_json(self) -> None:
         import json
@@ -547,7 +602,15 @@ class CalculatorTests(unittest.TestCase):
             calc.run_calculator("nonexistent", {})
 
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "tools" / "kb.py"), "calc", "ethanol", "--e-pct", "85", "--json"],
+            [
+                sys.executable,
+                str(REPO_ROOT / "tools" / "kb.py"),
+                "calc",
+                "ethanol",
+                "--e-pct",
+                "85",
+                "--json",
+            ],
             capture_output=True,
             text=True,
             timeout=10,
@@ -701,8 +764,12 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(report["overview"]["unique_sessions"], 1)
             self.assertEqual(report["overview"]["errors"], 1)
             self.assertEqual(report["coverage"]["read_topics"], 1)
-            self.assertEqual(report["gaps"]["zero_hit_queries"][0]["query"], "zzz_nonexistent_manifold_xyz")
-            self.assertEqual(report["gaps"]["high_escalation_topics"][0]["topic_id"], "wall_wetting_film")
+            self.assertEqual(
+                report["gaps"]["zero_hit_queries"][0]["query"], "zzz_nonexistent_manifold_xyz"
+            )
+            self.assertEqual(
+                report["gaps"]["high_escalation_topics"][0]["topic_id"], "wall_wetting_film"
+            )
             self.assertEqual(report["gaps"]["high_escalation_topics"][0]["l1_to_l2_escalations"], 1)
             self.assertTrue(report["gaps"]["suggestions"])
 
@@ -716,10 +783,10 @@ class TelemetryTests(unittest.TestCase):
         import json
         import threading
 
-        received: list[tuple[str, dict[str, str], dict[str, object]]] = []
+        received: list[tuple[str, dict[str, str], dict[str, Any]]] = []
 
         class _Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length)
                 hdrs = {k.lower(): v for k, v in self.headers.items()}
@@ -780,7 +847,7 @@ class TelemetryTests(unittest.TestCase):
         self.assertIn("/v1/metrics", by_path)
         hdrs, payload = by_path["/v1/traces"]
         self.assertEqual(hdrs.get("authorization"), "Bearer secret123")
-        rs = payload["resourceSpans"][0]  # type: ignore[index]
+        rs = payload["resourceSpans"][0]
         res_attrs = {a["key"]: a["value"]["stringValue"] for a in rs["resource"]["attributes"]}
         self.assertEqual(res_attrs["service.name"], "ecal-test-svc")
         self.assertEqual(res_attrs["project.name"], "vq")
@@ -791,12 +858,14 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(span["kind"], 2)
         self.assertEqual(span["status"]["code"], 1)
         span_attrs = {a["key"]: a["value"] for a in span["attributes"]}
-        self.assertEqual(span_attrs["gen_ai.tool.name"]["stringValue"], "engine_calibration_kb_calculate")
+        self.assertEqual(
+            span_attrs["gen_ai.tool.name"]["stringValue"], "engine_calibration_kb_calculate"
+        )
         self.assertEqual(span_attrs["kb.calculator"]["stringValue"], "ethanol")
 
         # Verify cumulative OTLP/HTTP metrics payload
         _, m_payload = by_path["/v1/metrics"]
-        m_items = m_payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]  # type: ignore[index]
+        m_items = m_payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
         m_by_name = {m["name"]: m for m in m_items}
         self.assertIn("kb_tool_calls", m_by_name)
         self.assertEqual(m_by_name["kb_tool_calls"]["sum"]["aggregationTemporality"], 2)
@@ -824,8 +893,8 @@ class TelemetryTests(unittest.TestCase):
                 "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "",
             }
             with mock.patch.dict(os.environ, env, clear=False):
-                # 1. Reformulation streak: two consecutive searches without get_topic,
-                #    first returns top_id that is never opened (abandoned), second followed by manual fallback.
+                # 1. Reformulation streak: two consecutive searches without get_topic;
+                #    first returns an unopened top_id (abandoned), second triggers manual fallback.
                 mcp_server.handle_request(
                     {
                         "jsonrpc": "2.0",
@@ -906,7 +975,9 @@ class TelemetryTests(unittest.TestCase):
             report = telemetry.analyze_usage(events, feedback=fb_items)
 
             self.assertEqual(len(report["gaps"]["manual_fallbacks"]), 1)
-            self.assertEqual(report["gaps"]["manual_fallbacks"][0]["manual_query"], "x-tau film decay constant")
+            self.assertEqual(
+                report["gaps"]["manual_fallbacks"][0]["manual_query"], "x-tau film decay constant"
+            )
             self.assertEqual(len(report["gaps"]["query_reformulations"]), 1)
             self.assertEqual(report["gaps"]["query_reformulations"][0]["attempts"], 2)
             self.assertEqual(report["effectiveness"]["top1_abandon_rate_pct"], 100.0)
@@ -960,7 +1031,13 @@ class TelemetryTests(unittest.TestCase):
             env.pop("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", None)
 
             subprocess.run(
-                [sys.executable, str(REPO_ROOT / "tools" / "kb.py"), "search", "wall wetting", "--json"],
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools" / "kb.py"),
+                    "search",
+                    "wall wetting",
+                    "--json",
+                ],
                 capture_output=True,
                 text=True,
                 env=env,

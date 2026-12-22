@@ -1,0 +1,13 @@
+toml-version = "v1.0.0"
+
+[files]
+exclude = [
+    ".git/**",
+    ".venv/**",
+    "build/**",
+    "logs/**",
+    "raw/**",
+]
+
+[schema]
+enabled = false
