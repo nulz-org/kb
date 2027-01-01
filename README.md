@@ -130,30 +130,28 @@ When using the CLI directly instead of MCP, instruct the agent at the start of a
 
 ## Usage telemetry & OpenTelemetry export
 
-Both the MCP server and CLI query commands record lightweight, fail-silent usage events to local `logs/usage.jsonl` (gitignored) using OpenTelemetry GenAI Semantic Conventions (`gen_ai.operation.name`, `gen_ai.tool.name`, `duration_ms`, `error.type`) plus KB-specific signals (`kb.channel`, `kb.hit_count`, `kb.top_id`, `kb.top_score`, `kb.level`, `kb.path_mode`, `kb.calculator`). Explicit outcome feedback (`helpful`, `partial`, `missing`, `inaccurate`) is logged append-only to `logs/feedback.jsonl` via `kb.py feedback` or MCP `engine_calibration_kb_log_feedback`.
+Both the MCP server and CLI query commands record lightweight, fail-silent usage and feedback events to local `logs/` (gitignored):
 
-- Analyze effectiveness and detect zero-hit queries, weak search scores, `KB -> manual` fallbacks, query reformulation loops, abandoned top-1 hits, unreachable graph paths, `L1 -> L2` escalations, tool errors, and open feedback items:
+- Inspect usage statistics and search gaps locally:
   ```bash
   python3 tools/kb.py stats
   python3 tools/kb.py stats --days 30 --gaps
   ```
-- Export standard OTLP/HTTP JSON traces (`/v1/traces`), Prometheus-compatible cumulative metrics (`/v1/metrics`: `kb_tool_calls`, `kb_tool_duration`, `kb_search_zero_hits`, `kb_feedback`), and feedback logs (`/v1/logs`) to any OpenTelemetry Collector (Grafana `otel-lgtm`, Tempo/Prometheus/Loki, Jaeger, Arize/Phoenix) with zero extra dependencies by setting standard OTel environment variables:
-  - `OTEL_EXPORTER_OTLP_ENDPOINT` (e.g., `http://127.0.0.1:4318`) or per-signal `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`
-  - `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, and optional W3C `TRACEPARENT`
-- Disable local and OTLP telemetry completely with `ENGINE_KB_TELEMETRY=0`, or redirect log files with `ENGINE_KB_TELEMETRY_PATH` / `ENGINE_KB_FEEDBACK_PATH`.
+- Export standard OTLP/HTTP traces, metrics, and logs to any OpenTelemetry Collector with zero extra dependencies by setting standard `OTEL_EXPORTER_OTLP_*` environment variables (for example `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318`).
+- Disable local and OTLP telemetry completely with `ENGINE_KB_TELEMETRY=0`.
 
 ## Repository map
 
 | Path | Contents |
 | --- | --- |
-| [`bootstrap/`](bootstrap/) | Layer 0 hand-curated startup context (`00-core-invariants.md`, `01-ecu-taxonomy.md`, `02-formulas-quickref.md`) and domain `profiles/` |
+| [`bootstrap/`](bootstrap/) | Layer 0 startup context (core invariants, ECU taxonomy, formulas) and domain profiles |
 | [`topics/`](topics/) | Layer 1 domain-grouped Markdown calibration cards, symptom guides, and ECU platform references |
-| [`build/`](build/) | Compiled deterministic outputs (`graph.json`, `GRAPH_REPORT.md`, `tree.json`) and local gitignored SQLite FTS5 index |
-| [`tools/`](tools/) | Zero-dependency CLI (`kb.py`), physics calculators (`calc.py`), stdio MCP server (`mcp_server.py`), OTel telemetry (`telemetry.py`), and reference engine (`refs.py`) |
-| [`bench/`](bench/) | Regression benchmark suite (`queries.toml`) for search, symptom diagnosis, impact, and causal paths |
-| [`tests/`](tests/) | Unit, graph integrity, MCP protocol, and benchmark test suites (`test_kb.py`) |
-| [`docs/`](docs/) | Visual identity assets (`assets/logo.svg`) |
-| [`SCHEMA.md`](SCHEMA.md) | Frontmatter, typed-edge ontology, and L1/L2 authoring contract (paired with `domains.toml`, `sources.toml`, `sources.lock.toml`) |
+| [`build/`](build/) | Compiled deterministic graph outputs and local gitignored SQLite FTS5 index |
+| [`tools/`](tools/) | Zero-dependency CLI, physics calculators, stdio MCP server, OTel telemetry, and reference engine |
+| [`bench/`](bench/) | Regression benchmark suite for search, symptom diagnosis, impact, and causal paths |
+| [`tests/`](tests/) | Unit, graph integrity, MCP protocol, file-limit, and benchmark test suites |
+| [`docs/`](docs/) | Visual identity assets |
+| [`SCHEMA.md`](SCHEMA.md) | Frontmatter, typed-edge ontology, and authoring contract |
 
 ## Running tests
 
