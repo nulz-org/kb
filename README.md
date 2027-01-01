@@ -9,7 +9,7 @@ Give engineers and AI agents fast, deterministic, physics-grounded lookup across
 
 </div>
 
-**Contents:** [At a glance](#at-a-glance) | [Features](#features) | [Quick start](#quick-start) | [Local MCP server & agent integration](#local-mcp-server--agent-integration) | [Usage telemetry & OpenTelemetry export](#usage-telemetry--opentelemetry-export) | [Repository map](#repository-map) | [Running tests](#running-tests) | [Support](#support) | [License](#license)
+**Contents:** [At a glance](#at-a-glance) | [Features](#features) | [Quick start](#quick-start) | [Local MCP server & agent integration](#local-mcp-server--agent-integration) | [Usage telemetry & OpenTelemetry export](#usage-telemetry--opentelemetry-export) | [Repository map](#repository-map) | [Running tests](#running-tests) | [Donate](#donate) | [License](#license)
 
 ## At a glance
 
@@ -161,9 +161,9 @@ Both the MCP server and CLI query commands record lightweight, fail-silent usage
 python3 -m unittest discover -s tests -v
 ```
 
-## Support
+## Donate
 
-`nulz kb` is developed and maintained independently. If this knowledge base or its calculators help your calibration work, you can support ongoing development at [nulz.org/support](https://nulz.org/support/?from=kb).
+`nulz kb` is developed and maintained independently. If this knowledge base or its calculators help your calibration work, you can support ongoing development at [nulz.org/donate](https://nulz.org/donate/?from=kb).
 
 ## License
 
