@@ -1,0 +1,13 @@
+[plugin]
+id = "nulz.kb"
+name = "Engine Calibration Knowledge Base"
+version = "0.0.0"
+api_version = "1.0"
+entrypoint = "plugin:create_plugin"
+description = "In-process ICE and ECU calibration knowledge base: layered topic lookup (L0/L1/L2), hybrid FTS5 + PageRank search, symptom root-cause diagnosis, causal impact and path tracing, and physics-grounded calibration calculators exposed via the read-only engine-calibration-kb MCP server."
+author = "nulz-org"
+homepage = "https://github.com/nulz-org/kb"
+requires_restart_on_toggle = false
+default_enabled = true
+capabilities = ["mcp_extension"]
+tags = ["kb", "calibration", "mcp", "ice", "ecu", "diagnostics", "calculators"]

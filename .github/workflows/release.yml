@@ -1,0 +1,276 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Auto-increment from latest v* SemVer tag (ignored when tag is provided)"
+        required: false
+        type: choice
+        default: "rc"
+        options:
+          - rc
+          - patch
+          - minor
+          - major
+      tag:
+        description: "Optional explicit SemVer tag (e.g. v1.0.0-rc.1 or 1.0.0); overrides bump"
+        required: false
+        default: ""
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Release preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: false
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          source_sha=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
+          uv run --no-project python scripts/release_version.py resolve \
+            --ref-type "${GITHUB_REF_TYPE}" \
+            --ref-name "${GITHUB_REF_NAME}" \
+            --input-tag "${INPUT_TAG}" \
+            --bump "${INPUT_BUMP}" \
+            --head-sha "${source_sha}" \
+            --github-output "${GITHUB_OUTPUT}"
+          echo "sha=${source_sha}" >> "${GITHUB_OUTPUT}"
+      - name: Enforce green Verify KB run on master
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          run_id=$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow check.yml \
+            --branch master --commit "${SOURCE_SHA}" --status success \
+            --limit 10 --json databaseId,event \
+            --jq '[.[] | select(.event != "pull_request")][0].databaseId // empty')
+          if [[ -z "${run_id}" ]]; then
+            echo "::error::No successful Verify KB run for ${SOURCE_SHA} on master"
+            exit 1
+          fi
+          echo "Verified green Verify KB run ${run_id} for ${SOURCE_SHA} on master."
+
+  package-nulz-plugin:
+    name: Package nulz kb studio plugin
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+      - name: Sync locked environment
+        run: uv sync --frozen --python "3.11"
+      - name: Build and verify the nulz.kb plugin archive
+        env:
+          UV_FROZEN: "1"
+          UV_NO_SYNC: "1"
+          UV_PYTHON: "3.11"
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          uv run python scripts/build_plugin_zip.py \
+            --output tmp/nulz-plugin \
+            --version "${VERSION}"
+          uv run python - "${VERSION}" "tmp/nulz-plugin/nulz-plugin-kb-v${VERSION}.zip" <<'PY'
+          import shutil
+          import sys
+          import tempfile
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          from nulz_studio_sdk import PluginHost, verify_plugin_contract
+
+          expected, archive = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(archive, "r") as zf:
+              plugin_ver = tomllib.loads(zf.read("plugin.toml").decode("utf-8"))["plugin"]["version"]
+              pack_ver = tomllib.loads(zf.read("data/pack.toml").decode("utf-8"))["pack"]["version"]
+          if plugin_ver != expected or pack_ver != expected:
+              raise SystemExit(
+                  f"version mismatch in {archive}: plugin.toml={plugin_ver!r}, "
+                  f"data/pack.toml={pack_ver!r}, expected={expected!r}"
+              )
+          report = verify_plugin_contract(archive, api_version="1.0")
+          if not report.passed or report.errors or report.warnings:
+              raise SystemExit(
+                  f"verify_plugin_contract failed for {archive}: {report.issues}"
+              )
+          if report.manifest is None or report.manifest.version != expected:
+              raise SystemExit(
+                  f"manifest version mismatch for {archive}: "
+                  f"got {report.manifest.version if report.manifest else None!r}, "
+                  f"expected {expected!r}"
+              )
+          with tempfile.TemporaryDirectory() as td:
+              plugins_dir = Path(td)
+              shutil.copy2(archive, plugins_dir / "nulz.kb.zip")
+              host = PluginHost(api_version="1.0")
+              recs = host.load_core(include_entry_points=False, plugin_dirs=(plugins_dir,))
+              if len(recs) != 1 or recs[0].state != "loaded":
+                  raise SystemExit(f"PluginHost smoke load failed: {recs}")
+              srv = host.mcp_extensions.build_readonly_servers(None)["engine-calibration-kb"]
+              resp = srv.handle_payload(
+                  {
+                      "jsonrpc": "2.0",
+                      "id": 1,
+                      "method": "tools/call",
+                      "params": {
+                          "name": "engine_calibration_kb_search_topics",
+                          "arguments": {"query": "knock detonation", "limit": 2},
+                      },
+                  },
+                  read_only=True,
+              )
+              if not isinstance(resp, dict) or resp["result"]["isError"]:
+                  raise SystemExit(f"PluginHost MCP smoke call failed: {resp}")
+              if not resp["result"]["structuredContent"]["direct"]:
+                  raise SystemExit(f"PluginHost MCP smoke search returned zero hits: {resp}")
+              host.unload_plugin("nulz.kb")
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nulz-kb-plugin
+          path: tmp/nulz-plugin/nulz-plugin-kb-v${{ needs.preflight.outputs.version }}.zip
+          if-no-files-found: error
+          overwrite: true
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [preflight, package-nulz-plugin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: nulz-kb-plugin
+          path: tmp/release
+      - name: Write release notes and checksums
+        run: |
+          uv run --no-project python scripts/release_notes.py \
+            --commit "${SOURCE_SHA}" \
+            --version "${VERSION}" \
+            --assets tmp/release \
+            --output tmp/release-notes.md
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
+            tagged_commit=$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}" || true)
+            if [[ "${tagged_commit}" != "${SOURCE_SHA}" ]]; then
+              echo "::error::Tag ${TAG} points to ${tagged_commit:-<non-commit>} instead of ${SOURCE_SHA}"
+              exit 1
+            fi
+          fi
+
+          plugin_asset="tmp/release/nulz-plugin-kb-v${VERSION}.zip"
+          checksums="tmp/release/SHA256SUMS.txt"
+          if [[ ! -f "${plugin_asset}" || ! -f "${checksums}" ]]; then
+            echo "::error::Missing expected release assets in tmp/release/"
+            exit 1
+          fi
+
+          mkdir -p tmp
+          view_err_file="tmp/gh-release-view.err"
+          release_json=""
+          set +e
+          release_json=$(gh release view "${TAG}" --json isDraft 2>"${view_err_file}")
+          view_rc=$?
+          set -e
+
+          if [[ "${view_rc}" -eq 0 ]]; then
+            draft=$(jq -r '.isDraft' <<< "${release_json}")
+            if [[ "${draft}" != "true" && "${draft}" != "false" ]]; then
+              echo "::error::Unexpected isDraft value for release ${TAG}: ${draft}"
+              exit 1
+            fi
+          else
+            view_err=$(<"${view_err_file}")
+            if [[ "${view_err}" == *"release not found"* ]]; then
+              draft=""
+            else
+              echo "::error::Failed to query GitHub Release ${TAG} (exit ${view_rc}): ${view_err}"
+              exit "${view_rc}"
+            fi
+          fi
+
+          if [[ "${draft}" == "false" ]]; then
+            echo "Release ${TAG} is already published."
+            exit 0
+          fi
+
+          prerelease_flag=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+
+          assets=("${plugin_asset}" "${checksums}")
+          if [[ "${draft}" != "true" ]]; then
+            gh release create "${TAG}" --draft --target "${SOURCE_SHA}" \
+              --title "nulz kb ${TAG}" "${prerelease_flag[@]}" \
+              --notes-file tmp/release-notes.md
+          fi
+          gh release upload "${TAG}" "${assets[@]}" --clobber
+          gh release edit "${TAG}" --target "${SOURCE_SHA}" \
+            --title "nulz kb ${TAG}" \
+            --prerelease="${PRERELEASE}" \
+            --notes-file tmp/release-notes.md --draft=false

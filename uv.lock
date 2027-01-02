@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 
 [[package]]
@@ -110,6 +110,7 @@ source = { virtual = "." }
 dev = [
     { name = "actionlint-py" },
     { name = "deptry" },
+    { name = "nulz-studio-sdk" },
     { name = "pre-commit" },
     { name = "ruff" },
     { name = "shellcheck-py" },
@@ -124,12 +125,34 @@ dev = [
 dev = [
     { name = "actionlint-py", specifier = ">=1.7.12.25" },
     { name = "deptry", specifier = ">=0.25.1" },
+    { name = "nulz-studio-sdk", specifier = ">=1.6.0,<2" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "ruff", specifier = ">=0.17.8" },
     { name = "shellcheck-py", specifier = ">=0.12.0.1" },
     { name = "tombi", specifier = ">=1.12.1" },
     { name = "ty", specifier = ">=1.5.0" },
     { name = "vulture", specifier = ">=2.16" },
+]
+
+[[package]]
+name = "nulz-studio-sdk"
+version = "1.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nulz-telemetry" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/61/d5/f714ba6f0191169fe05b8456dbac2bf9a1a205dccdfed22d9143e0c50dc4/nulz_studio_sdk-1.6.0.tar.gz", hash = "sha256:8a116153bdec561667b8a70caf5992cb47e772145617eb30d4348345f5582ecd", size = 155106, upload-time = "2027-01-01T03:52:33.416Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/31/04/431df2489559450d466eea551784fd447b6ef3c1f5c295ad428b8ea7d63c/nulz_studio_sdk-1.6.0-py3-none-any.whl", hash = "sha256:86612afd4eb74dfa0711180054b036bba179a826a3a833308f120155c154de79", size = 156530, upload-time = "2027-01-01T03:52:32.291Z" },
+]
+
+[[package]]
+name = "nulz-telemetry"
+version = "0.1.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f6/98/9a21247af85926fb84d8e4c46b8b591b5ed288c3146809631739fe76ca0f/nulz_telemetry-0.1.2.tar.gz", hash = "sha256:62f22d8cf0f98ab0976c2cd2feb4171d6dfb02183dcf891672098e6330ae566c", size = 48548, upload-time = "2026-12-25T17:57:06.82Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/47/e4/9a0dca04f26b2d948ccd1d5ca77bab5f2adf244341c623aa3ce801a6a683/nulz_telemetry-0.1.2-py3-none-any.whl", hash = "sha256:4b2e6891c6d7ef77a52bd5b00c0321ba95713195a2564f5fcad2ee59ce9e6973", size = 46967, upload-time = "2026-12-25T17:57:05.993Z" },
 ]
 
 [[package]]

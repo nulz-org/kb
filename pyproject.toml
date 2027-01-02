@@ -10,6 +10,7 @@ dependencies = []
 dev = [
     "actionlint-py>=1.7.12.25",
     "deptry>=0.25.1",
+    "nulz-studio-sdk>=1.6.0,<2",
     "pre-commit>=4.7.0",
     "ruff>=0.17.8",
     "shellcheck-py>=0.12.0.1",
@@ -33,6 +34,7 @@ exclude = [
     "dist",
     "logs",
     "raw",
+    "tmp",
 ]
 
 [tool.ruff]
@@ -40,8 +42,10 @@ target-version = "py311"
 line-length = 100
 extend-exclude = [
     "build",
+    "dist",
     "logs",
     "raw",
+    "tmp",
 ]
 
 [tool.ruff.format]
@@ -89,7 +93,7 @@ python-version = "3.11"
 extra-paths = ["tools", "scripts"]
 
 [tool.ty.src]
-include = ["tools", "tests", "scripts"]
+include = ["tools", "tests", "scripts", "plugin"]
 
 [tool.ty.rules]
 all = "error"
@@ -102,8 +106,10 @@ error-on-warning = true
 [tool.deptry]
 extend_exclude = [
     "build",
+    "dist",
     "logs",
     "raw",
+    "tmp",
 ]
 known_first_party = [
     "_calc_fuel",
@@ -118,14 +124,23 @@ known_first_party = [
     "_telemetry_otlp",
     "_telemetry_report",
     "_telemetry_stats",
+    "build_plugin_zip",
     "calc",
     "check_file_limits",
     "kb",
+    "kb_core",
     "mcp_server",
+    "plugin",
     "refs",
+    "release_notes",
+    "release_version",
     "telemetry",
 ]
 
+[tool.deptry.per_rule_ignores]
+# Plugin API contracts provided by nulz studio at runtime; dev-only in this repo.
+DEP004 = ["nulz_studio_sdk"]
+
 [tool.vulture]
-paths = ["tools", "scripts"]
+paths = ["tools", "scripts", "plugin"]
 min_confidence = 80

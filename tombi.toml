@@ -5,8 +5,10 @@ exclude = [
     ".git/**",
     ".venv/**",
     "build/**",
+    "dist/**",
     "logs/**",
     "raw/**",
+    "tmp/**",
 ]
 
 [schema]

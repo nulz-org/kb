@@ -69,3 +69,49 @@ jobs:
 
       - name: Run unit, MCP, calculator, and file-limits test suite
         run: uv run --no-project --python "${{ matrix.python-version }}" python -m unittest discover -s tests -v
+
+  verify-plugin:
+    name: Verify nulz studio plugin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Sync locked environment
+        run: uv sync --frozen --python "3.11"
+
+      - name: Build and verify nulz-plugin-kb archive
+        env:
+          UV_FROZEN: "1"
+          UV_NO_SYNC: "1"
+          UV_PYTHON: "3.11"
+          NULZ_REQUIRE_STUDIO_SDK: "1"
+        run: |
+          uv run python scripts/build_plugin_zip.py --output tmp/nulz-plugin
+          uv run python - "tmp/nulz-plugin/nulz-plugin-kb-v0.0.0.zip" <<'PY'
+          import sys
+          from nulz_studio_sdk import verify_plugin_contract
+
+          archive = sys.argv[1]
+          report = verify_plugin_contract(archive, api_version="1.0")
+          if not report.passed or report.errors or report.warnings:
+              raise SystemExit(
+                  f"verify_plugin_contract failed for {archive}: {report.issues}"
+              )
+          print(
+              f"verify_plugin_contract PASSED: {report.plugin_id} "
+              f"v{report.manifest.version if report.manifest else '?'} "
+              f"capabilities={report.owned_capabilities}"
+          )
+          PY
+          uv run python -m unittest tests/test_studio_plugin.py -v

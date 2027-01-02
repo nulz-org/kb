@@ -9,6 +9,10 @@ raw/
 # Local usage telemetry logs (analyzed via `python3 tools/kb.py stats`)
 logs/
 
+# Local plugin build and CI staging outputs
+dist/
+tmp/
+
 # Python / OS artifacts
 .venv/
 .ruff_cache/
