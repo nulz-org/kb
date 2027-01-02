@@ -3,8 +3,9 @@ SHELL := /bin/sh
 
 UV ?= uv
 PYTHON ?= $(UV) run python
+PLUGIN_OUT ?= dist/plugin
 
-.PHONY: help check static-check lint check-ruff format-check typecheck check-deps check-deadcode check-file-limits check-shell check-workflows check-toml kb-check bench test build hooks-install
+.PHONY: help check static-check lint check-ruff format-check typecheck check-deps check-deadcode check-file-limits check-shell check-workflows check-toml kb-check bench test build plugin-build plugin-verify hooks-install
 
 help:
 	@printf '%s\n' \
@@ -27,6 +28,8 @@ help:
 		'  bench             Run retrieval, diagnosis, impact, and causal path benchmarks.' \
 		'  test              Run the unittest suite.' \
 		'  build             Rebuild compiled KB artifacts and local FTS5 index.' \
+		'  plugin-build      Build the nulz-plugin-kb ZIP archive and SHA256SUMS.txt.' \
+		'  plugin-verify     Verify the built nulz.kb plugin archive against nulz-studio-sdk.' \
 		'  hooks-install     Install the local pre-commit hooks from .pre-commit-config.yaml.'
 
 check-ruff:
@@ -77,6 +80,12 @@ test:
 
 build:
 	$(PYTHON) tools/kb.py build
+
+plugin-build:
+	$(PYTHON) scripts/build_plugin_zip.py --output $(PLUGIN_OUT)
+
+plugin-verify:
+	NULZ_REQUIRE_STUDIO_SDK=1 $(PYTHON) -m unittest tests/test_studio_plugin.py -v
 
 check: static-check kb-check bench
 

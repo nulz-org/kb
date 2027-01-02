@@ -9,7 +9,7 @@ Give engineers and AI agents fast, deterministic, physics-grounded lookup across
 
 </div>
 
-**Contents:** [At a glance](#at-a-glance) | [Features](#features) | [Quick start](#quick-start) | [Local MCP server & agent integration](#local-mcp-server--agent-integration) | [Usage telemetry & OpenTelemetry export](#usage-telemetry--opentelemetry-export) | [Repository map](#repository-map) | [Running tests](#running-tests) | [Donate](#donate) | [License](#license)
+**Contents:** [At a glance](#at-a-glance) | [Features](#features) | [Quick start](#quick-start) | [Local MCP server & agent integration](#local-mcp-server--agent-integration) | [nulz studio plugin](#nulz-studio-plugin) | [Usage telemetry & OpenTelemetry export](#usage-telemetry--opentelemetry-export) | [Repository map](#repository-map) | [Running tests](#running-tests) | [Donate](#donate) | [License](#license)
 
 ## At a glance
 
@@ -39,6 +39,7 @@ Setup    Clone the repository and run `python3 tools/kb.py build` and
 | **Symptom diagnosis** | Reverse-trace drivability and datalog symptoms (`diagnose`) to ranked root causes and verification checks |
 | **Engineering calculators** | Physics-grounded calculators (`tools/calc.py`) for Draper knock frequency, injector sizing / KRKTE, ethanol / E85 blends, air mass, turbo matching, diesel EOI, MAF scaling, and BMEP |
 | **Zero-dependency MCP server** | Standard JSON-RPC 2.0 stdio MCP server (`tools/mcp_server.py`) exposing tools and resources with zero external Python packages |
+| **nulz studio plugin** | Installable plugin (`plugin/`) exposing the knowledge base and calculators inside `nulz studio` |
 | **Reference cache & OTel telemetry** | Reproducible reference fetcher/extractor (`sources.lock.toml`) plus local JSONL effectiveness analytics and optional OTLP/HTTP trace, metric, and log export |
 
 ## Quick start
@@ -128,6 +129,17 @@ When using the CLI directly instead of MCP, instruct the agent at the start of a
 2. Use `search`, `diagnose`, `show --level l1`, `impact`, and `path` to pull only the exact nodes needed instead of loading the entire repository.
 3. Escalate to `show --level l2` or `refs search` only for the specific topics and primary references relevant to the active decision.
 
+## nulz studio plugin
+
+`nulz kb` is also distributed as a plugin for [`nulz studio`](https://github.com/nulz-org/studio) via GitHub Releases, giving the embedded AI assistant direct access to the knowledge base and calculators without a local checkout.
+
+Build and verify the plugin locally:
+
+```bash
+make plugin-build
+make plugin-verify
+```
+
 ## Usage telemetry & OpenTelemetry export
 
 Both the MCP server and CLI query commands record lightweight, fail-silent usage and feedback events to local `logs/` (gitignored):
@@ -148,6 +160,8 @@ Both the MCP server and CLI query commands record lightweight, fail-silent usage
 | [`topics/`](topics/) | Layer 1 domain-grouped Markdown calibration cards, symptom guides, and ECU platform references |
 | [`build/`](build/) | Compiled deterministic graph outputs and local gitignored SQLite FTS5 index |
 | [`tools/`](tools/) | Zero-dependency CLI, physics calculators, stdio MCP server, OTel telemetry, and reference engine |
+| [`plugin/`](plugin/) | `nulz studio` plugin (`nulz.kb`) |
+| [`scripts/`](scripts/) | Quality checks, plugin packaging, and release scripts |
 | [`bench/`](bench/) | Regression benchmark suite for search, symptom diagnosis, impact, and causal paths |
 | [`tests/`](tests/) | Unit, graph integrity, MCP protocol, file-limit, and benchmark test suites |
 | [`docs/`](docs/) | Visual identity assets |
